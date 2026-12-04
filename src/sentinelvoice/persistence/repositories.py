@@ -25,7 +25,14 @@ from sentinelvoice.domain.models import (
     OutboxRecord,
     OutboxStatus,
 )
-from sentinelvoice.persistence.models import IngestionEventORM, OutboxEventORM
+from sentinelvoice.persistence.interfaces import OutboxClaimBatch
+from sentinelvoice.persistence.models import (
+    IngestionEventORM,
+    OutboxEventORM,
+    OutboxProcessingReceiptORM,
+)
+
+_LEASE_RECLAIM_LIMIT_ERROR = "LEASE_RECLAIM_LIMIT_EXCEEDED"
 
 
 def _require_utc(dt: datetime, *, field_name: str) -> datetime:
@@ -53,6 +60,7 @@ def _outbox_orm_to_record(row: OutboxEventORM) -> OutboxRecord:
         payload=dict(row.payload),
         status=OutboxStatus(row.status),
         attempt_count=row.attempt_count,
+        reclaim_count=row.reclaim_count,
         next_attempt_at=row.next_attempt_at,
         locked_until=row.locked_until,
         lease_token=row.lease_token,
@@ -121,6 +129,7 @@ class PostgresIngestionRepository:
                             payload=serialized_payload,
                             status=OutboxStatus.PENDING.value,
                             attempt_count=0,
+                            reclaim_count=0,
                             next_attempt_at=event.received_at_utc,
                             locked_until=None,
                             lease_token=None,
@@ -176,23 +185,26 @@ class PostgresIngestionRepository:
 
 
 class PostgresOutboxRepository:
-    """Transaction-safe PostgreSQL outbox repository with lease ownership & recovery."""
+    """Transaction-safe PostgreSQL outbox repository with bounded crash recovery."""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def claim_pending_events(
+    async def claim_batch(
         self,
         *,
         limit: int,
         now_utc: datetime,
         lease_duration_seconds: float = 30.0,
-    ) -> tuple[OutboxRecord, ...]:
-        """Claim due pending/retrying or lease-expired events with FOR UPDATE SKIP LOCKED."""
+        max_lease_reclaims: int = 3,
+    ) -> OutboxClaimBatch:
+        """Claim due events, reclaim expired leases, and dead-letter crash-looping rows."""
         if limit < 1:
             raise InvalidOutboxTransitionError("claim limit must be >= 1.")
         if lease_duration_seconds <= 0.0:
             raise InvalidOutboxTransitionError("lease_duration_seconds must be > 0.")
+        if max_lease_reclaims < 1:
+            raise InvalidOutboxTransitionError("max_lease_reclaims must be >= 1.")
 
         utc_now = _require_utc(now_utc, field_name="now_utc")
         lease_until = utc_now + timedelta(seconds=lease_duration_seconds)
@@ -222,27 +234,120 @@ class PostgresOutboxRepository:
                     )
                     rows = (await session.execute(stmt)).scalars().all()
                     if not rows:
-                        return ()
+                        return OutboxClaimBatch(
+                            records=(), reclaimed_count=0, dead_lettered_count=0
+                        )
 
-                    ingestion_ids = [row.ingestion_event_id for row in rows]
+                    processing_ingestion_ids: list[UUID] = []
+                    dead_letter_ingestion_ids: list[UUID] = []
                     claimed: list[OutboxRecord] = []
+                    reclaimed_count = 0
+                    dead_lettered_count = 0
 
                     for row in rows:
-                        new_token = uuid4()
+                        was_expired_lease = row.status == OutboxStatus.PROCESSING.value
+                        if was_expired_lease:
+                            reclaimed_count += 1
+                            row.reclaim_count += 1
+                            if row.reclaim_count > max_lease_reclaims:
+                                row.status = OutboxStatus.DEAD_LETTER.value
+                                row.locked_until = None
+                                row.lease_token = None
+                                row.last_error_code = _LEASE_RECLAIM_LIMIT_ERROR
+                                dead_letter_ingestion_ids.append(row.ingestion_event_id)
+                                dead_lettered_count += 1
+                                continue
+
                         row.status = OutboxStatus.PROCESSING.value
                         row.locked_until = lease_until
-                        row.lease_token = new_token
+                        row.lease_token = uuid4()
+                        processing_ingestion_ids.append(row.ingestion_event_id)
                         claimed.append(_outbox_orm_to_record(row))
 
-                    await session.execute(
-                        update(IngestionEventORM)
-                        .where(IngestionEventORM.id.in_(ingestion_ids))
-                        .values(
-                            status=EventStatus.PROCESSING.value,
-                            updated_at=func.now(),
+                    if processing_ingestion_ids:
+                        await session.execute(
+                            update(IngestionEventORM)
+                            .where(IngestionEventORM.id.in_(processing_ingestion_ids))
+                            .values(
+                                status=EventStatus.PROCESSING.value,
+                                updated_at=func.now(),
+                            )
                         )
+
+                    if dead_letter_ingestion_ids:
+                        await session.execute(
+                            update(IngestionEventORM)
+                            .where(IngestionEventORM.id.in_(dead_letter_ingestion_ids))
+                            .values(
+                                status=EventStatus.DEAD_LETTER.value,
+                                updated_at=func.now(),
+                            )
+                        )
+
+                    return OutboxClaimBatch(
+                        records=tuple(claimed),
+                        reclaimed_count=reclaimed_count,
+                        dead_lettered_count=dead_lettered_count,
                     )
-                    return tuple(claimed)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def claim_pending_events(
+        self,
+        *,
+        limit: int,
+        now_utc: datetime,
+        lease_duration_seconds: float = 30.0,
+        max_lease_reclaims: int = 3,
+    ) -> tuple[OutboxRecord, ...]:
+        """Claim up to `limit` due outbox events without blocking concurrent workers."""
+        batch = await self.claim_batch(
+            limit=limit,
+            now_utc=now_utc,
+            lease_duration_seconds=lease_duration_seconds,
+            max_lease_reclaims=max_lease_reclaims,
+        )
+        return batch.records
+
+    async def renew_lease(
+        self,
+        *,
+        outbox_id: UUID,
+        lease_token: UUID,
+        now_utc: datetime,
+        lease_duration_seconds: float,
+    ) -> datetime:
+        """Extend locked_until for an active processing event owned by lease_token."""
+        if lease_duration_seconds <= 0.0:
+            raise InvalidOutboxTransitionError("lease_duration_seconds must be > 0.")
+
+        utc_now = _require_utc(now_utc, field_name="now_utc")
+        new_locked_until = utc_now + timedelta(seconds=lease_duration_seconds)
+
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    stmt = (
+                        select(OutboxEventORM)
+                        .where(OutboxEventORM.id == outbox_id)
+                        .with_for_update()
+                    )
+                    row = (await session.execute(stmt)).scalar_one_or_none()
+                    if row is None:
+                        raise InvalidOutboxTransitionError(
+                            f"Outbox record '{outbox_id}' does not exist."
+                        )
+                    if row.status != OutboxStatus.PROCESSING.value:
+                        raise InvalidOutboxTransitionError(
+                            f"Cannot renew lease for outbox event in status '{row.status}'."
+                        )
+                    if row.lease_token != lease_token:
+                        raise OutboxLeaseLostError()
+
+                    row.locked_until = new_locked_until
+                    return new_locked_until
+        except (InvalidOutboxTransitionError, OutboxLeaseLostError):
+            raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc
 
@@ -369,5 +474,44 @@ class PostgresOutboxRepository:
                 )
                 row = (await session.execute(stmt)).scalar_one_or_none()
                 return _outbox_orm_to_record(row) if row is not None else None
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+
+class PostgresProcessingReceiptRepository:
+    """Atomic idempotency receipt store preventing duplicate durable handler effects."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def record_receipt_idempotent(
+        self,
+        *,
+        ingestion_event_id: UUID,
+        outbox_event_id: UUID,
+        handler_name: str,
+        processed_at: datetime,
+    ) -> bool:
+        """Insert a durable receipt once per ingestion_event_id; return False on replay."""
+        utc_processed = _require_utc(processed_at, field_name="processed_at")
+        clean_handler = handler_name.strip()[:128] or "default_handler"
+
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    stmt = (
+                        pg_insert(OutboxProcessingReceiptORM)
+                        .values(
+                            id=uuid4(),
+                            ingestion_event_id=ingestion_event_id,
+                            outbox_event_id=outbox_event_id,
+                            handler_name=clean_handler,
+                            processed_at=utc_processed,
+                        )
+                        .on_conflict_do_nothing(index_elements=["ingestion_event_id"])
+                        .returning(OutboxProcessingReceiptORM.id)
+                    )
+                    inserted = (await session.execute(stmt)).scalar_one_or_none()
+                    return inserted is not None
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc

@@ -99,3 +99,27 @@ class InvalidOutboxTransitionError(SentinelVoiceError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, error_code="INVALID_OUTBOX_TRANSITION")
+
+
+class RetryableHandlerError(TransientProcessingError):
+    """Raised by an outbox event handler to request bounded retry with backoff."""
+
+    def __init__(
+        self,
+        message: str = "Transient handler failure.",
+        *,
+        error_code: str = "HANDLER_RETRYABLE_ERROR",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class PermanentHandlerError(PermanentValidationError):
+    """Raised by an outbox event handler when retries cannot succeed."""
+
+    def __init__(
+        self,
+        message: str = "Permanent handler failure.",
+        *,
+        error_code: str = "HANDLER_PERMANENT_ERROR",
+    ) -> None:
+        super().__init__(message, error_code=error_code)

@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sentinelvoice.domain.models import OutboxRecord
+
 
 class ProcessingJob(BaseModel):
     """Unit of work scheduled onto the bounded AsyncIO worker pool."""
@@ -28,4 +30,12 @@ class AsyncTaskDispatcherProtocol(Protocol):
 
     async def enqueue(self, job: ProcessingJob) -> None:
         """Submit a job with explicit backpressure if queue capacity is exhausted."""
+        ...
+
+
+class OutboxEventHandlerProtocol(Protocol):
+    """At-least-once event handler contract; implementations MUST be idempotent."""
+
+    async def handle(self, event: OutboxRecord) -> None:
+        """Process a claimed outbox event safely under at-least-once delivery."""
         ...

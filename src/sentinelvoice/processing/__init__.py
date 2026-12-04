@@ -1,5 +1,16 @@
-"""Module 4: Asynchronous Processing — bounded worker queue, retries, and recovery."""
+"""Module 4: Asynchronous Processing — outbox worker, concurrency, and retries."""
 
-from sentinelvoice.processing.interfaces import AsyncTaskDispatcherProtocol, ProcessingJob
+from sentinelvoice.processing.interfaces import (
+    AsyncTaskDispatcherProtocol,
+    OutboxEventHandlerProtocol,
+    ProcessingJob,
+)
+from sentinelvoice.processing.worker import OutboxWorker, OutboxWorkerConfig
 
-__all__ = ["AsyncTaskDispatcherProtocol", "ProcessingJob"]
+__all__ = [
+    "AsyncTaskDispatcherProtocol",
+    "OutboxEventHandlerProtocol",
+    "OutboxWorker",
+    "OutboxWorkerConfig",
+    "ProcessingJob",
+]

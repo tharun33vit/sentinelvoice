@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MAX_ALLOWED_PAYLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
@@ -53,11 +53,16 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=200)
     db_connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
 
-    # Asynchronous processing & retry controls
+    # Asynchronous processing, outbox leases & retry controls
     worker_concurrency: int = Field(default=8, ge=1, le=256)
     queue_max_size: int = Field(default=10_000, ge=10, le=500_000)
+    outbox_batch_size: int = Field(default=10, ge=1, le=500)
+    outbox_poll_interval_seconds: float = Field(default=0.5, ge=0.01, le=60.0)
     outbox_lease_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
-    max_retry_attempts: int = Field(default=3, ge=0, le=20)
+    outbox_heartbeat_interval_seconds: float = Field(default=10.0, gt=0.0, le=1800.0)
+    outbox_max_lease_reclaims: int = Field(default=3, ge=1, le=50)
+    outbox_handler_timeout_seconds: float = Field(default=25.0, gt=0.0, le=3600.0)
+    max_retry_attempts: int = Field(default=3, ge=1, le=20)
     retry_backoff_base_seconds: float = Field(default=0.5, ge=0.05, le=30.0)
 
     # Optional / explicitly fallible semantic evaluator
@@ -75,6 +80,15 @@ class Settings(BaseSettings):
                 "database_url must use the 'postgresql+asyncpg://' SQLAlchemy async driver scheme."
             )
         return value
+
+    @model_validator(mode="after")
+    def validate_outbox_heartbeat_lt_lease(self) -> "Settings":
+        """Ensure heartbeat renewal fires strictly faster than lease expiration."""
+        if self.outbox_heartbeat_interval_seconds >= self.outbox_lease_seconds:
+            raise ValueError(
+                "outbox_heartbeat_interval_seconds must be strictly less than outbox_lease_seconds."
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

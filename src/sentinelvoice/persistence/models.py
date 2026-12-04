@@ -104,6 +104,7 @@ class OutboxEventORM(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    reclaim_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lease_token: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
@@ -121,6 +122,7 @@ class OutboxEventORM(Base):
             name="uq_outbox_events_ingestion_event_id",
         ),
         CheckConstraint("attempt_count >= 0", name="attempt_count_nonneg"),
+        CheckConstraint("reclaim_count >= 0", name="reclaim_count_nonneg"),
         CheckConstraint(_VALID_STATUS_SQL, name="status_valid"),
         CheckConstraint(_VALID_EVENT_TYPE_SQL, name="event_type_valid"),
         CheckConstraint(
@@ -134,5 +136,49 @@ class OutboxEventORM(Base):
             "locked_until",
             "created_at",
             postgresql_where=text("status = 'processing'"),
+        ),
+    )
+
+
+class OutboxProcessingReceiptORM(Base):
+    """Idempotency receipt ensuring at-least-once delivery yields single durable side effects."""
+
+    __tablename__ = "outbox_processing_receipts"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    ingestion_event_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(
+            "ingestion_events.id",
+            name="fk_receipts_ingestion_event_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    outbox_event_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(
+            "outbox_events.id",
+            name="fk_receipts_outbox_event_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    handler_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "ingestion_event_id",
+            name="uq_receipts_ingestion_event_id",
+        ),
+        UniqueConstraint(
+            "outbox_event_id",
+            name="uq_receipts_outbox_event_id",
         ),
     )

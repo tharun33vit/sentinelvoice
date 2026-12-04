@@ -49,6 +49,19 @@ def test_settings_validates_outbox_lease_seconds_bounds() -> None:
 
 
 @pytest.mark.unit
+def test_settings_validates_heartbeat_and_reclaim_bounds() -> None:
+    """Heartbeat interval must be strictly smaller than lease duration and reclaims >= 1."""
+    with pytest.raises(ValidationError, match="outbox_heartbeat_interval_seconds"):
+        Settings(
+            _env_file=None,
+            outbox_lease_seconds=10.0,
+            outbox_heartbeat_interval_seconds=10.0,
+        )
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, outbox_max_lease_reclaims=0)
+
+
+@pytest.mark.unit
 def test_redact_sensitive_fields_masks_secrets_and_transcripts() -> None:
     """Sensitive fields are masked recursively before structured logging."""
     raw = {

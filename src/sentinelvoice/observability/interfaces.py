@@ -4,10 +4,26 @@ from typing import Protocol
 
 
 class MetricsRecorderProtocol(Protocol):
-    """Interface for operational counters and latency histograms (Phase 1+)."""
+    """Interface for operational counters, gauges, and latency observations."""
 
-    def increment(self, name: str, *, labels: dict[str, str] | None = None) -> None:
+    def increment(
+        self,
+        name: str,
+        value: int = 1,
+        *,
+        labels: dict[str, str] | None = None,
+    ) -> None:
         """Increment a named operational counter."""
+        ...
+
+    def set_gauge(
+        self,
+        name: str,
+        value: float,
+        *,
+        labels: dict[str, str] | None = None,
+    ) -> None:
+        """Set a named operational gauge value."""
         ...
 
     def observe_duration_ms(

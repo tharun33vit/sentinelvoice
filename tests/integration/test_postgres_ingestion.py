@@ -5,7 +5,7 @@ import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
@@ -22,16 +22,25 @@ from sentinelvoice.domain.errors import (
     IdempotencyConflictError,
     InvalidOutboxTransitionError,
     OutboxLeaseLostError,
+    PermanentHandlerError,
+    RetryableHandlerError,
 )
-from sentinelvoice.domain.models import EventType, OutboxStatus
+from sentinelvoice.domain.models import EventType, OutboxRecord, OutboxStatus
 from sentinelvoice.main import create_app
 from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
+from sentinelvoice.observability.metrics import InMemoryMetricsRecorder
 from sentinelvoice.persistence.engine import build_async_engine, build_session_factory
-from sentinelvoice.persistence.models import IngestionEventORM, OutboxEventORM
+from sentinelvoice.persistence.models import (
+    IngestionEventORM,
+    OutboxEventORM,
+    OutboxProcessingReceiptORM,
+)
 from sentinelvoice.persistence.repositories import (
     PostgresIngestionRepository,
     PostgresOutboxRepository,
+    PostgresProcessingReceiptRepository,
 )
+from sentinelvoice.processing.worker import OutboxWorker, OutboxWorkerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -83,8 +92,38 @@ async def pg_engine() -> AsyncIterator[AsyncEngine]:
 @pytest.mark.integration
 @pytest.mark.postgres
 async def test_migration_upgrade_and_downgrade(pg_engine: AsyncEngine) -> None:
-    """Alembic upgrade/downgrade cleanly transitions between base, 0001, and 0002."""
+    """Alembic upgrade/downgrade cleanly transitions between base, 0001, 0002, and 0003."""
     db_url = _get_test_db_url()
+    async with pg_engine.connect() as conn:
+        cols_0003 = (
+            (
+                await conn.execute(
+                    text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = 'outbox_events'"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert {"locked_until", "lease_token", "last_error_code", "reclaim_count"} <= set(cols_0003)
+        tables_0003 = (
+            (
+                await conn.execute(
+                    text(
+                        "SELECT tablename FROM pg_tables "
+                        "WHERE schemaname = 'public' ORDER BY tablename"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert "outbox_processing_receipts" in tables_0003
+
+    await pg_engine.dispose()
+    await asyncio.to_thread(_run_alembic, db_url, "downgrade", "0002_outbox_lease_checks")
     async with pg_engine.connect() as conn:
         cols_0002 = (
             (
@@ -99,6 +138,7 @@ async def test_migration_upgrade_and_downgrade(pg_engine: AsyncEngine) -> None:
             .all()
         )
         assert {"locked_until", "lease_token", "last_error_code"} <= set(cols_0002)
+        assert "reclaim_count" not in cols_0002
 
     await pg_engine.dispose()
     await asyncio.to_thread(_run_alembic, db_url, "downgrade", "0001_initial_ingestion")
@@ -784,3 +824,335 @@ async def test_postgres_check_constraints_enforce_integrity(pg_engine: AsyncEngi
                         lease_token=uuid4(),
                     )
                 )
+
+    # 6. Negative reclaim_count rejected by CHECK constraint
+    with pytest.raises(IntegrityError):
+        async with session_factory() as session:
+            async with session.begin():
+                session.add(
+                    OutboxEventORM(
+                        id=uuid4(),
+                        ingestion_event_id=parent_id,
+                        event_type=EventType.CONVERSATION_TURN.value,
+                        payload={"ok": True},
+                        status="pending",
+                        attempt_count=0,
+                        reclaim_count=-1,
+                        next_attempt_at=now,
+                    )
+                )
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+async def test_postgres_bounded_crash_recovery_reclaim_limit(pg_engine: AsyncEngine) -> None:
+    """Repeated worker crashes beyond max_lease_reclaims quarantine event to dead_letter."""
+    session_factory = build_session_factory(pg_engine)
+    ing_repo = PostgresIngestionRepository(session_factory)
+    outbox_repo = PostgresOutboxRepository(session_factory)
+    normalizer = DeterministicEventNormalizer()
+
+    from sentinelvoice.ingestion.interfaces import RawConversationPayload
+
+    raw = RawConversationPayload.model_validate(
+        {
+            "source_system": "crash-src",
+            "conversation_id": "conv-crash-limit",
+            "agent_id": "agent-crash",
+            "event_type": "conversation.turn",
+            "occurred_at": "2026-12-04T05:00:00Z",
+            "turns": [
+                {
+                    "turn_index": 0,
+                    "speaker": "caller",
+                    "text": "Simulated crash loop.",
+                    "timestamp_utc": "2026-12-04T05:00:00Z",
+                }
+            ],
+        }
+    )
+    now = datetime.now(UTC)
+    event = normalizer.normalize(
+        event_id=uuid4(),
+        idempotency_key="crash-loop-key",
+        payload_digest=normalizer.compute_canonical_digest(raw),
+        received_at_utc=now,
+        raw=raw,
+    )
+    receipt = await ing_repo.persist_event_and_outbox(event=event, outbox_id=uuid4())
+
+    # Initial claim (reclaim_count=0)
+    b0 = await outbox_repo.claim_batch(
+        limit=5,
+        now_utc=now + timedelta(seconds=1),
+        lease_duration_seconds=5.0,
+        max_lease_reclaims=2,
+    )
+    assert len(b0.records) == 1
+    assert b0.reclaimed_count == 0
+    assert b0.records[0].reclaim_count == 0
+
+    # Crash #1 -> reclaim #1 (allowed)
+    b1 = await outbox_repo.claim_batch(
+        limit=5,
+        now_utc=now + timedelta(seconds=10),
+        lease_duration_seconds=5.0,
+        max_lease_reclaims=2,
+    )
+    assert len(b1.records) == 1
+    assert b1.reclaimed_count == 1
+    assert b1.records[0].reclaim_count == 1
+
+    # Crash #2 -> reclaim #2 (allowed)
+    b2 = await outbox_repo.claim_batch(
+        limit=5,
+        now_utc=now + timedelta(seconds=20),
+        lease_duration_seconds=5.0,
+        max_lease_reclaims=2,
+    )
+    assert len(b2.records) == 1
+    assert b2.reclaimed_count == 1
+    assert b2.records[0].reclaim_count == 2
+
+    # Crash #3 -> reclaim #3 > max_lease_reclaims(2) -> dead_letter!
+    b3 = await outbox_repo.claim_batch(
+        limit=5,
+        now_utc=now + timedelta(seconds=30),
+        lease_duration_seconds=5.0,
+        max_lease_reclaims=2,
+    )
+    assert b3.records == ()
+    assert b3.reclaimed_count == 1
+    assert b3.dead_lettered_count == 1
+
+    stored = await outbox_repo.get_by_ingestion_event_id(receipt.event_id)
+    assert stored is not None
+    assert stored.status == OutboxStatus.DEAD_LETTER
+    assert stored.reclaim_count == 3
+    assert stored.last_error_code == "LEASE_RECLAIM_LIMIT_EXCEEDED"
+    assert stored.locked_until is None
+    assert stored.lease_token is None
+
+    async with session_factory() as session:
+        ing = (
+            await session.execute(
+                select(IngestionEventORM).where(IngestionEventORM.id == receipt.event_id)
+            )
+        ).scalar_one()
+        assert ing.status == "dead_letter"
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+async def test_postgres_lease_renewal_and_stale_renewal_rejected(pg_engine: AsyncEngine) -> None:
+    """Lease renewal extends unexpired lease for current owner and rejects stale owners."""
+    session_factory = build_session_factory(pg_engine)
+    ing_repo = PostgresIngestionRepository(session_factory)
+    outbox_repo = PostgresOutboxRepository(session_factory)
+    normalizer = DeterministicEventNormalizer()
+
+    from sentinelvoice.ingestion.interfaces import RawConversationPayload
+
+    raw = RawConversationPayload.model_validate(
+        {
+            "source_system": "renew-src",
+            "conversation_id": "conv-renew-1",
+            "agent_id": "agent-renew",
+            "event_type": "conversation.turn",
+            "occurred_at": "2026-12-04T05:00:00Z",
+            "turns": [
+                {
+                    "turn_index": 0,
+                    "speaker": "caller",
+                    "text": "Renew lease check.",
+                    "timestamp_utc": "2026-12-04T05:00:00Z",
+                }
+            ],
+        }
+    )
+    now = datetime.now(UTC)
+    event = normalizer.normalize(
+        event_id=uuid4(),
+        idempotency_key="renew-key-1",
+        payload_digest=normalizer.compute_canonical_digest(raw),
+        received_at_utc=now,
+        raw=raw,
+    )
+    await ing_repo.persist_event_and_outbox(event=event, outbox_id=uuid4())
+
+    first = await outbox_repo.claim_pending_events(
+        limit=1, now_utc=now + timedelta(seconds=1), lease_duration_seconds=10.0
+    )
+    assert len(first) == 1
+    token_1 = first[0].lease_token
+    assert token_1 is not None
+
+    extended = await outbox_repo.renew_lease(
+        outbox_id=first[0].id,
+        lease_token=token_1,
+        now_utc=now + timedelta(seconds=5),
+        lease_duration_seconds=10.0,
+    )
+    assert extended == now + timedelta(seconds=15)
+
+    # At t+12s the extended lease is still valid and cannot be reclaimed
+    assert (
+        await outbox_repo.claim_pending_events(
+            limit=1, now_utc=now + timedelta(seconds=12), lease_duration_seconds=10.0
+        )
+        == ()
+    )
+
+    # After t+15s it expires and another worker reclaims with token_2
+    reclaimed = await outbox_repo.claim_pending_events(
+        limit=1, now_utc=now + timedelta(seconds=16), lease_duration_seconds=10.0
+    )
+    assert len(reclaimed) == 1
+    token_2 = reclaimed[0].lease_token
+    assert token_2 is not None and token_2 != token_1
+
+    # Stale worker cannot renew with token_1
+    with pytest.raises(OutboxLeaseLostError):
+        await outbox_repo.renew_lease(
+            outbox_id=first[0].id,
+            lease_token=token_1,
+            now_utc=now + timedelta(seconds=17),
+            lease_duration_seconds=10.0,
+        )
+
+    await outbox_repo.mark_completed(
+        outbox_id=first[0].id,
+        lease_token=token_2,
+        processed_at=now + timedelta(seconds=18),
+    )
+
+    with pytest.raises(InvalidOutboxTransitionError):
+        await outbox_repo.renew_lease(
+            outbox_id=first[0].id,
+            lease_token=token_2,
+            now_utc=now + timedelta(seconds=19),
+            lease_duration_seconds=10.0,
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+async def test_postgres_worker_end_to_end_and_duplicate_delivery_idempotency(
+    pg_engine: AsyncEngine,
+) -> None:
+    """OutboxWorker processes PostgreSQL events and duplicate deliveries yield one receipt."""
+    session_factory = build_session_factory(pg_engine)
+    ing_repo = PostgresIngestionRepository(session_factory)
+    outbox_repo = PostgresOutboxRepository(session_factory)
+    receipt_repo = PostgresProcessingReceiptRepository(session_factory)
+    normalizer = DeterministicEventNormalizer()
+
+    from sentinelvoice.ingestion.interfaces import RawConversationPayload
+
+    current_time = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
+
+    async def _seed(key: str) -> UUID:
+        raw = RawConversationPayload.model_validate(
+            {
+                "source_system": "worker-e2e",
+                "conversation_id": f"conv-{key}",
+                "agent_id": "agent-e2e",
+                "event_type": "conversation.completed",
+                "occurred_at": "2026-12-04T11:59:00Z",
+                "turns": [
+                    {
+                        "turn_index": 0,
+                        "speaker": "caller",
+                        "text": f"Payload {key}",
+                        "timestamp_utc": "2026-12-04T11:59:00Z",
+                    }
+                ],
+            }
+        )
+        ev = normalizer.normalize(
+            event_id=uuid4(),
+            idempotency_key=key,
+            payload_digest=normalizer.compute_canonical_digest(raw),
+            received_at_utc=current_time,
+            raw=raw,
+        )
+        rec = await ing_repo.persist_event_and_outbox(event=ev, outbox_id=uuid4())
+        return rec.event_id
+
+    ev_ok = await _seed("ok")
+    ev_retry = await _seed("retry")
+    ev_perm = await _seed("perm")
+    ev_dup = await _seed("dup")
+
+    retry_attempts = 0
+    dup_handler_calls = 0
+
+    class _IdempotentTestHandler:
+        async def handle(self, event: OutboxRecord) -> None:
+            nonlocal retry_attempts, dup_handler_calls
+            if event.ingestion_event_id == ev_perm:
+                raise PermanentHandlerError("invalid policy payload", error_code="PERM_BAD")
+            if event.ingestion_event_id == ev_retry and retry_attempts == 0:
+                retry_attempts += 1
+                raise RetryableHandlerError("temporary failure", error_code="RETRY_TEMP")
+            if event.ingestion_event_id == ev_dup:
+                dup_handler_calls += 1
+                # Simulate crash AFTER durable side effect on first delivery
+                created = await receipt_repo.record_receipt_idempotent(
+                    ingestion_event_id=event.ingestion_event_id,
+                    outbox_event_id=event.id,
+                    handler_name="idempotent_test_handler",
+                    processed_at=current_time,
+                )
+                if dup_handler_calls == 1:
+                    assert created is True
+                    raise RetryableHandlerError("crashed after side effect", error_code="POST_FX")
+                assert created is False
+                return
+
+            await receipt_repo.record_receipt_idempotent(
+                ingestion_event_id=event.ingestion_event_id,
+                outbox_event_id=event.id,
+                handler_name="idempotent_test_handler",
+                processed_at=current_time,
+            )
+
+    metrics = InMemoryMetricsRecorder()
+    cfg = OutboxWorkerConfig(
+        batch_size=10,
+        poll_interval_seconds=0.05,
+        max_concurrency=4,
+        lease_duration_seconds=10.0,
+        heartbeat_interval_seconds=2.0,
+        max_lease_reclaims=3,
+        max_retry_attempts=3,
+        retry_backoff_base_seconds=1.0,
+        handler_timeout_seconds=5.0,
+    )
+    worker = OutboxWorker(
+        outbox_repository=outbox_repo,
+        handler=_IdempotentTestHandler(),
+        config=cfg,
+        metrics=metrics,
+        clock=lambda: current_time,
+    )
+
+    # First pass: ok completes, perm dead-letters, retry & dup go to retrying
+    assert await worker.run_once_and_drain() == 4
+
+    # Advance clock past backoff for retry & dup
+    current_time = current_time + timedelta(seconds=5)
+    assert await worker.run_once_and_drain() == 2
+
+    assert (await outbox_repo.get_by_ingestion_event_id(ev_ok)).status == OutboxStatus.COMPLETED  # type: ignore[union-attr]
+    assert (await outbox_repo.get_by_ingestion_event_id(ev_retry)).status == OutboxStatus.COMPLETED  # type: ignore[union-attr]
+    assert (await outbox_repo.get_by_ingestion_event_id(ev_perm)).status == OutboxStatus.DEAD_LETTER  # type: ignore[union-attr]
+    assert (await outbox_repo.get_by_ingestion_event_id(ev_dup)).status == OutboxStatus.COMPLETED  # type: ignore[union-attr]
+    assert dup_handler_calls == 2
+
+    async with session_factory() as session:
+        receipt_count = (
+            await session.execute(select(func.count()).select_from(OutboxProcessingReceiptORM))
+        ).scalar_one()
+        # 3 completed events -> 3 unique receipts (ev_dup delivered twice still produced 1 receipt!)
+        assert receipt_count == 3

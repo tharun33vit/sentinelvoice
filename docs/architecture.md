@@ -107,10 +107,25 @@ Client / Voice Platform
   - Completed (`completed`) and dead-letter (`dead_letter`) events are terminal and cannot be reclaimed.
 - **Immutable audit trail (Phase 2):** Completed evaluations insert into `audit_records` and `violation_evidences` in a single atomic transaction alongside updating `ingestion_events.status = COMPLETED`.
 
-### 4.4 Asynchronous Processing, Concurrency & Failures
-- Ingestion decouples HTTP response latency from evaluation latency using a bounded `asyncio.Queue` (`SENTINELVOICE_QUEUE_MAX_SIZE`) consumed by `SENTINELVOICE_WORKER_CONCURRENCY` workers.
-- Backpressure: When the in-memory queue is full, ingestion still persists the event or returns `503 Service Unavailable` with `Retry-After` (configurable; Phase 1 will benchmark queue vs DB-backed outbox polling).
-- Transient failures (e.g., DB connection blip) trigger bounded exponential backoff (`SENTINELVOICE_MAX_RETRY_ATTEMPTS`). Permanent or exhausted failures transition the event to `FAILED_TERMINAL` / `DEAD_LETTER` and emit a fail-closed critical audit record when `SENTINELVOICE_FAIL_CLOSED_ON_CRITICAL_ERROR=true`.
+### 4.4 Asynchronous Outbox Worker, Leases & Bounded Crash Recovery (Stage 4)
+- **Worker Lifecycle (`OutboxWorker`):**
+  - Polls `PostgresOutboxRepository.claim_batch(...)` using short transactions (`FOR UPDATE SKIP LOCKED`), strictly bounding batch claims to available semaphore slots (`min(outbox_batch_size, max_concurrency - active_tasks)`).
+  - Database transactions are **never** held open while `OutboxEventHandlerProtocol.handle` executes.
+  - Graceful `stop(timeout_seconds=...)` halts polling, awaits in-flight handlers up to the timeout, cancels remaining tasks, and resets concurrency gauges. Workers are not auto-started on FastAPI HTTP startup in Phase 1.
+- **Heartbeat & Lease Ownership:**
+  - Every claim assigns `locked_until = now_utc + outbox_lease_seconds` and a fresh `lease_token` (`UUID`).
+  - While a handler runs, a background heartbeat calls `renew_lease(...)` every `outbox_heartbeat_interval_seconds` (`< outbox_lease_seconds`). If `renew_lease` raises `OutboxLeaseLostError` or `InvalidOutboxTransitionError`, the worker immediately cancels the running handler task.
+  - Handlers are bounded by `outbox_handler_timeout_seconds`; timeouts cancel the handler and route to `HANDLER_TIMEOUT` retry.
+- **Bounded Crash Recovery (`reclaim_count` vs `attempt_count`):**
+  - `attempt_count`: counts **explicit, handled processing failures** recorded via `mark_retry_or_dead_letter`.
+  - `reclaim_count`: counts **unexpected lease-expiration reclamations** (`status == 'processing' AND locked_until <= now_utc`) caused by worker crashes or heartbeat loss.
+  - Once `reclaim_count > SENTINELVOICE_OUTBOX_MAX_LEASE_RECLAIMS`, `claim_batch` atomically quarantines the row to `dead_letter` (`last_error_code = 'LEASE_RECLAIM_LIMIT_EXCEEDED'`, `ingestion_events.status = 'dead_letter'`) so a poison payload cannot crash-loop indefinitely.
+- **Retry & Dead-Letter Behavior:**
+  - `RetryableHandlerError` (and unexpected exceptions, sanitized to `UNHANDLED_<TYPE>`) schedule exponential backoff (`retry_backoff_base_seconds * 2^attempt_count`) up to `max_retry_attempts`, then move to `dead_letter`.
+  - `PermanentHandlerError` moves immediately to `dead_letter`.
+- **Handler Idempotency Contract (`outbox_processing_receipts`):**
+  - Because delivery is **at-least-once**, handlers MUST be idempotent. For PostgreSQL-backed durable side effects, `PostgresProcessingReceiptRepository.record_receipt_idempotent` enforces `UNIQUE(ingestion_event_id)` and `UNIQUE(outbox_event_id)` via `ON CONFLICT DO NOTHING`. Arbitrary external side effects without downstream idempotency keys cannot be guaranteed exactly-once.
+- **Known Limitations:** `InMemoryMetricsRecorder` exposes process-local telemetry only (Prometheus `/metrics` export and deterministic policy/invariant handlers remain Phase 2 deliverables).
 
 ### 4.5 Scaling to 100,000 Daily Calls (Design Envelope)
 - **Workload math (analytical target, not measured):**

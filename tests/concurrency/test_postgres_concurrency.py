@@ -5,7 +5,7 @@ import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
@@ -17,15 +17,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from sentinelvoice.config.settings import Settings
 from sentinelvoice.domain.errors import OutboxLeaseLostError
-from sentinelvoice.domain.models import OutboxStatus
+from sentinelvoice.domain.models import OutboxRecord, OutboxStatus
 from sentinelvoice.main import create_app
 from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
 from sentinelvoice.persistence.engine import build_async_engine, build_session_factory
-from sentinelvoice.persistence.models import IngestionEventORM, OutboxEventORM
+from sentinelvoice.persistence.models import (
+    IngestionEventORM,
+    OutboxEventORM,
+    OutboxProcessingReceiptORM,
+)
 from sentinelvoice.persistence.repositories import (
     PostgresIngestionRepository,
     PostgresOutboxRepository,
+    PostgresProcessingReceiptRepository,
 )
+from sentinelvoice.processing.worker import OutboxWorker, OutboxWorkerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -416,3 +422,194 @@ async def test_concurrent_stale_vs_fresh_lease_completion_prevents_corruption(
     assert stored is not None
     assert stored.status == OutboxStatus.COMPLETED
     assert stored.processed_at == fresh_ts
+
+
+@pytest.mark.concurrency
+@pytest.mark.postgres
+async def test_two_outbox_workers_process_concurrently_without_double_receipts(
+    pg_concurrency_engine: AsyncEngine,
+) -> None:
+    """Two concurrent OutboxWorker instances process 12 events once each with 12 receipts."""
+    session_factory = build_session_factory(pg_concurrency_engine)
+    ing_repo = PostgresIngestionRepository(session_factory)
+    outbox_repo = PostgresOutboxRepository(session_factory)
+    receipt_repo = PostgresProcessingReceiptRepository(session_factory)
+    normalizer = DeterministicEventNormalizer()
+
+    from sentinelvoice.ingestion.interfaces import RawConversationPayload
+
+    now = datetime.now(UTC)
+    for idx in range(12):
+        raw = RawConversationPayload.model_validate(
+            {
+                "source_system": "two-workers-src",
+                "conversation_id": f"conv-2w-{idx}",
+                "agent_id": "agent-2w",
+                "event_type": "conversation.completed",
+                "occurred_at": "2026-12-04T05:00:00Z",
+                "turns": [
+                    {
+                        "turn_index": 0,
+                        "speaker": "caller",
+                        "text": f"Concurrent worker message {idx}",
+                        "timestamp_utc": "2026-12-04T05:00:00Z",
+                    }
+                ],
+            }
+        )
+        ev = normalizer.normalize(
+            event_id=uuid4(),
+            idempotency_key=f"2w-key-{idx}",
+            payload_digest=normalizer.compute_canonical_digest(raw),
+            received_at_utc=now,
+            raw=raw,
+        )
+        await ing_repo.persist_event_and_outbox(event=ev, outbox_id=uuid4())
+
+    handler_calls: list[UUID] = []
+
+    class _ConcurrentReceiptHandler:
+        async def handle(self, event: OutboxRecord) -> None:
+            handler_calls.append(event.ingestion_event_id)
+            await asyncio.sleep(0.01)
+            await receipt_repo.record_receipt_idempotent(
+                ingestion_event_id=event.ingestion_event_id,
+                outbox_event_id=event.id,
+                handler_name="two_worker_handler",
+                processed_at=datetime.now(UTC),
+            )
+
+    cfg = OutboxWorkerConfig(
+        batch_size=3,
+        poll_interval_seconds=0.01,
+        max_concurrency=3,
+        lease_duration_seconds=10.0,
+        heartbeat_interval_seconds=2.0,
+        max_lease_reclaims=3,
+        max_retry_attempts=3,
+        retry_backoff_base_seconds=0.5,
+        handler_timeout_seconds=5.0,
+    )
+    worker_a = OutboxWorker(
+        outbox_repository=outbox_repo,
+        handler=_ConcurrentReceiptHandler(),
+        config=cfg,
+    )
+    worker_b = OutboxWorker(
+        outbox_repository=outbox_repo,
+        handler=_ConcurrentReceiptHandler(),
+        config=cfg,
+    )
+
+    await worker_a.start()
+    await worker_b.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline:
+            async with session_factory() as session:
+                completed_count = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(OutboxEventORM)
+                        .where(OutboxEventORM.status == "completed")
+                    )
+                ).scalar_one()
+            if completed_count == 12:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        await asyncio.gather(
+            worker_a.stop(timeout_seconds=2.0),
+            worker_b.stop(timeout_seconds=2.0),
+        )
+
+    assert len(handler_calls) == 12
+    assert len(set(handler_calls)) == 12
+
+    async with session_factory() as session:
+        receipt_count = (
+            await session.execute(select(func.count()).select_from(OutboxProcessingReceiptORM))
+        ).scalar_one()
+        assert receipt_count == 12
+
+
+@pytest.mark.concurrency
+@pytest.mark.postgres
+async def test_concurrent_lease_renewal_vs_reclaim_preserves_single_owner(
+    pg_concurrency_engine: AsyncEngine,
+) -> None:
+    """Racing renew_lease vs expired claim_batch maintains single-owner lease exclusivity."""
+    session_factory = build_session_factory(pg_concurrency_engine)
+    ing_repo = PostgresIngestionRepository(session_factory)
+    outbox_repo = PostgresOutboxRepository(session_factory)
+    normalizer = DeterministicEventNormalizer()
+
+    from sentinelvoice.ingestion.interfaces import RawConversationPayload
+
+    raw = RawConversationPayload.model_validate(
+        {
+            "source_system": "renew-race-src",
+            "conversation_id": "conv-renew-race",
+            "agent_id": "agent-rr",
+            "event_type": "conversation.turn",
+            "occurred_at": "2026-12-04T05:00:00Z",
+            "turns": [
+                {
+                    "turn_index": 0,
+                    "speaker": "caller",
+                    "text": "Testing renew vs reclaim race.",
+                    "timestamp_utc": "2026-12-04T05:00:00Z",
+                }
+            ],
+        }
+    )
+    now = datetime.now(UTC)
+    ev = normalizer.normalize(
+        event_id=uuid4(),
+        idempotency_key="renew-race-key",
+        payload_digest=normalizer.compute_canonical_digest(raw),
+        received_at_utc=now,
+        raw=raw,
+    )
+    receipt = await ing_repo.persist_event_and_outbox(event=ev, outbox_id=uuid4())
+
+    first = await outbox_repo.claim_pending_events(
+        limit=1, now_utc=now + timedelta(seconds=1), lease_duration_seconds=5.0
+    )
+    token_1 = first[0].lease_token
+    assert token_1 is not None
+
+    race_time = now + timedelta(seconds=10)
+    renew_res, reclaim_res = await asyncio.gather(
+        outbox_repo.renew_lease(
+            outbox_id=first[0].id,
+            lease_token=token_1,
+            now_utc=race_time,
+            lease_duration_seconds=10.0,
+        ),
+        outbox_repo.claim_batch(
+            limit=1,
+            now_utc=race_time,
+            lease_duration_seconds=10.0,
+            max_lease_reclaims=3,
+        ),
+        return_exceptions=True,
+    )
+
+    stored = await outbox_repo.get_by_ingestion_event_id(receipt.event_id)
+    assert stored is not None
+    assert stored.status == OutboxStatus.PROCESSING
+    assert stored.lease_token is not None
+
+    if isinstance(renew_res, OutboxLeaseLostError):
+        # Reclaim won first: stale renew failed, new token is active
+        assert not isinstance(reclaim_res, BaseException)
+        assert len(reclaim_res.records) == 1
+        assert stored.lease_token == reclaim_res.records[0].lease_token
+        assert stored.lease_token != token_1
+    else:
+        # Renew won first: extended lease blocked reclaim
+        assert not isinstance(renew_res, BaseException)
+        assert not isinstance(reclaim_res, BaseException)
+        assert reclaim_res.records == ()
+        assert stored.lease_token == token_1

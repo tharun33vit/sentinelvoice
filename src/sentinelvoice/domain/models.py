@@ -117,6 +117,7 @@ class OutboxRecord(BaseModel):
     payload: dict[str, object]
     status: OutboxStatus
     attempt_count: int = Field(ge=0)
+    reclaim_count: int = Field(default=0, ge=0)
     next_attempt_at: datetime
     locked_until: datetime | None = None
     lease_token: UUID | None = None
