@@ -51,14 +51,14 @@ Every invariant below specifies **what it guarantees**, **how the architecture e
 - **Test Strategy:** Integration test simulating worker crash after acceptance and verifying startup recovery sweeps and completes the persisted `PENDING` event (`tests/integration/` in Phase 1).
 
 ### INV-04: Deterministic Evaluation Under an Unchanged Policy Version
-- **Guarantee:** Given identical `NormalizedConversationEvent` input and identical `policy_version`, the Deterministic Policy Engine, Invariant Verification Engine, and Risk Classification Engine (excluding optional LLM semantic output) always produce bit-for-bit identical rule findings, invariant outcomes, and deterministic verdict.
-- **Enforcement:** Policy and invariant engines are pure functions with zero randomness, no wall-clock `datetime.now()` inside rule logic, sorted rule execution order, and canonical sorting of output evidence.
-- **Test Strategy:** Property/repeatability invariant test running identical events 100 times across different worker orders and asserting identical serialized deterministic outputs (`tests/invariant/` in Phase 1).
+- **Guarantee:** Given identical `AgentAction` / `NormalizedConversationEvent` input and identical `PolicyRegistry` (`policy_set_version` + `policy_set_digest`), the Deterministic Safety Policy Engine produces bit-for-bit identical `PolicyDecision` and `PolicyExplanation` outputs, independent of any LLM.
+- **Enforcement:** `PolicyRegistry` and `DeterministicSafetyPolicyEvaluator` are immutable, pure, side-effect-free, and free of dynamic code execution (`eval`/`exec`) or wall-clock calls, enforcing strict outcome precedence (`BLOCK > ESCALATE > REQUIRE_CONFIRMATION > ALLOW`) and default-deny (`BLOCK` when unmatched).
+- **Test Strategy:** Repeated deterministic evaluation, precedence conflict, default-deny, immutability, and exception fail-closed tests (`tests/unit/test_policy_engine.py`, `tests/invariant/test_policy_invariants.py`).
 
 ### INV-05: Policy-Version Traceability
-- **Guarantee:** Every persisted `AuditRecord` permanently records the exact `policy_version` (and rule-bundle digest) under which it was evaluated.
-- **Enforcement:** `policy_version` is a non-nullable column on `audit_records` populated from immutable evaluation context, not mutable global state.
-- **Test Strategy:** Integration test verifying `policy_version` and rule digest match the configured ruleset on every stored audit record (`tests/integration/` in Phase 1).
+- **Guarantee:** Every `PolicyDecision` and future persisted `AuditRecord` permanently records the exact `policy_set_version` and canonical SHA-256 `policy_set_digest` under which it was evaluated; mismatched `PolicyEvaluationContext.policy_version` fails closed (`INVALID_INPUT_FAIL_CLOSED`).
+- **Enforcement:** `PolicyRegistry` computes `policy_set_digest` over sorted serialized definitions, and `DeterministicSafetyPolicyEvaluator` rejects context version mismatches before rule matching.
+- **Test Strategy:** Unit and invariant tests verifying digest stability across input permutations, digest sensitivity to rule changes, and version-mismatch fail-closed behavior (`tests/unit/test_policy_engine.py`, `tests/invariant/test_policy_invariants.py`).
 
 ### INV-06: Evidence-Backed Violation Records
 - **Guarantee:** No violation or non-pass risk verdict may be emitted without structured evidence referencing exact `rule_id` / `invariant_id`, `turn_index` (or conversation span), matched criterion, and severity.

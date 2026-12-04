@@ -82,10 +82,20 @@ Client / Voice Platform
 
 ## 4. Core Architectural Decisions
 
-### 4.1 Deterministic Policy Evaluation Independent of LLM Evaluation
-- Deterministic checks (policy rules + state invariants) execute synchronously in memory with zero external network calls, guaranteeing repeatability under a pinned `policy_version`.
-- The LLM-based Semantic Safety Evaluator runs behind an explicit `SemanticEvaluatorProtocol` with strict timeouts (`SENTINELVOICE_LLM_EVALUATOR_TIMEOUT_SECONDS`), schema validation of outputs, and circuit-breaking.
-- If the LLM times out, returns malformed JSON, or is disabled, deterministic policy and invariant checks **still complete and enforce safety**. The verdict records `semantic_status = DEGRADED | DISABLED` rather than failing silently or letting unsafe calls pass.
+### 4.1 Deterministic Safety Policy Engine (Stage 5) & LLM Independence
+- **Declarative Policy Domain (`sentinelvoice.policy_engine.models`):**
+  - Typed, frozen Pydantic v2 models define `AgentAction`, `ActionCategory`, `PolicyDefinition`, `PolicyCondition`, `PolicyEvaluationContext`, `PolicyDecision`, `DecisionEvidence`, `PolicyExplanation`, and `PolicyVersion`.
+  - Policies use a finite set of allowlisted dotted field paths and declarative `ConditionOperator` predicates—zero `eval`, `exec`, or arbitrary Python expressions.
+  - Default policies distinguish `PolicyOrigin.CORE_REQUIREMENT` (verification gates, credential/PCI prohibition, mandatory disclosure, human escalation, explicit confirmation) from `PolicyOrigin.ILLUSTRATIVE_DEMO` (amount threshold, informational query allowance).
+- **Versioned Immutable Registry (`PolicyRegistry`):**
+  - Rejects duplicate `policy_id`s and invalid `PolicyVersion` strings, orders active policies deterministically, exposes immutable tuples, and computes a canonical SHA-256 `policy_set_digest`.
+- **Evaluation Flow, Precedence & Default Behavior (`DeterministicSafetyPolicyEvaluator`):**
+  - Implements `DeterministicSafetyPolicyEvaluatorProtocol` as a pure, side-effect-free boundary decoupled from HTTP, PostgreSQL, and worker wiring.
+  - **Outcomes:** `BLOCK`, `ESCALATE`, `REQUIRE_CONFIRMATION` (strictly `allowed=False`), and `ALLOW` (`allowed=True` only).
+  - **Precedence:** Restrictiveness rank always takes precedence over numeric priority (`BLOCK > ESCALATE > REQUIRE_CONFIRMATION > ALLOW`), followed by highest `priority` and lowest `policy_id`. No `ALLOW` rule can override a matching restrictive rule.
+  - **Default & Fail-Closed Behavior:** Unmatched actions default to `BLOCK` (`DEFAULT_DENY`); missing/invalid inputs, `policy_version` mismatches, empty registries, and unexpected evaluation exceptions fail closed to `BLOCK` (never silently returning `ALLOW`).
+  - **Explainability & Known Limitations:** Every `PolicyDecision` includes a read-only `PolicyExplanation` (applicable/matched IDs, rule outcomes, sanitized evidence, version, digest, evaluation status, reason) without echoing raw transcripts or secrets. Current policies are loaded from a local deterministic registry; persistent policy storage, conversation state-machine invariants, and worker integration remain deferred to subsequent Phase 2 stages.
+- **LLM Independence:** The optional LLM-based Semantic Safety Evaluator remains isolated behind `SemanticSafetyEvaluatorProtocol` and is never required for deterministic policy enforcement.
 
 ### 4.2 Event Idempotency Enforcement
 - Every submitted event carries an explicit `(source_system, idempotency_key)` pair (plus payload SHA-256 hash).
