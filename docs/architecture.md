@@ -1,0 +1,134 @@
+# SentinelVoice Architecture Specification (Phase 0)
+
+> **Status:** Phase 0 Architectural Foundation & Module Contracts  
+> **Target Workload:** 100,000 autonomous voice calls per day (design target; no measured benchmarks yet in Phase 0)  
+> **Runtime Stack:** Python 3.12.7, FastAPI, Pydantic v2, SQLAlchemy 2 (AsyncIO), PostgreSQL 16
+
+---
+
+## 1. Architectural Style: Modular Monolith with Explicit Extraction Seams
+
+SentinelVoice is designed as a **modular monolith** deployed as a stateless FastAPI application backed by PostgreSQL 16. Each of the 11 logical modules lives in its own subpackage under `src/sentinelvoice/` and communicates strictly through typed Pydantic/dataclass domain contracts and Python `Protocol` interfaces—never by reaching into another module's internal database tables or mutable state.
+
+### Why a Modular Monolith Initially?
+1. **Transactional integrity for safety invariants:** Event ingestion, idempotency key registration, and durable audit persistence can participate in atomic PostgreSQL transactions without distributed two-phase commit or saga complexity.
+2. **Zero inter-service network serialization tax at baseline:** Calling deterministic rule evaluators and invariant verifiers in-process takes microseconds rather than RPC hops.
+3. **Operational simplicity & reproducibility:** Single deployable container (`api`) + `postgres` enables one-command local verification (`make run`) and deterministic CI testing.
+4. **Clear horizontal scaling path:** Because module boundaries use async `Protocol` interfaces and stateless processing, CPU-heavy or IO-bound components can be split into standalone worker processes or services at 10x scale without rewriting domain logic.
+
+---
+
+## 2. Logical Modules & Responsibilities
+
+| # | Logical Module | Package | Responsibility |
+|---|---|---|---|
+| 1 | **API Gateway** | `sentinelvoice.api` | HTTP routing, request size/header guards, health/readiness probes (`/healthz`, `/readyz`), error mapping, auth middleware hook (Phase 1+). |
+| 2 | **Event Ingestion** | `sentinelvoice.ingestion` | Validates ingestion envelopes, computes/enforces `(tenant_id, idempotency_key)` deduplication, durably records accepted events before async dispatch. |
+| 3 | **Event Normalization** | `sentinelvoice.normalization` | Canonicalizes speaker roles, timestamps, Unicode (NFC), control-character stripping, and transcript turn ordering into immutable `NormalizedConversationEvent`. |
+| 4 | **Asynchronous Processing** | `sentinelvoice.processing` | Bounded AsyncIO worker pool / task dispatcher, backpressure (`QUEUE_MAX_SIZE`), retry with exponential backoff, dead-letter state transitions. |
+| 5 | **Deterministic Policy Engine** | `sentinelvoice.policy_engine` | Pure, side-effect-free, versioned rule evaluation (disclosure mandates, forbidden promises, PII/PCI leakage patterns, escalation triggers). Reproducible under fixed `policy_version`. |
+| 6 | **Semantic Safety Evaluator** | `sentinelvoice.semantic_evaluator` | Explicitly fallible, timeout-bounded optional LLM evaluator for nuanced/contextual violations (coercion, implied guarantees, subtle toxicity). Never authoritative alone. |
+| 7 | **Invariant Verification Engine** | `sentinelvoice.invariant_engine` | Formal state-machine & conversation-level invariant checks (e.g., consent before sensitive action, identity verification before account disclosure, no post-opt-out persuasion). |
+| 8 | **Risk Classification Engine** | `sentinelvoice.risk_engine` | Aggregates deterministic policy findings, invariant violations, and (if available) semantic signals into a deterministic `RiskVerdict` (`PASS`, `WARN`, `FAIL`, `INDETERMINATE_FAIL_CLOSED`). |
+| 9 | **Audit and Evidence Management** | `sentinelvoice.audit` | Builds immutable, evidence-backed `AuditRecord` payloads linking every violation to exact turn indices, rule IDs, policy version, and evaluation timestamps. |
+| 10 | **Persistence Layer** | `sentinelvoice.persistence` | SQLAlchemy 2 async engine/session management, ORM models, repository implementations, uniqueness constraints, and append-only audit storage. |
+| 11 | **Observability and Metrics** | `sentinelvoice.observability` | Structured JSON logging (with PII/secret redaction), correlation/trace IDs, Prometheus-compatible counters/histograms (Phase 1+). |
+
+---
+
+## 3. End-to-End Evaluation Flow (Target Design)
+
+```text
+Client / Voice Platform
+        │  POST /v1/events (Idempotency-Key, bounded payload)
+        ▼
+┌───────────────────┐
+│  1. API Gateway   │ ── Rejects oversized/malformed JSON (413/422)
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐     ┌──────────────────────────────────────┐
+│ 2. Event Ingestion│────▶│ 10. Persistence: ingestion_events    │
+│   (Idempotency)   │     │ UNIQUE(source_system, idempotency_key)│
+└─────────┬─────────┘     └──────────────────────────────────────┘
+          │ 202 Accepted (durably persisted)
+          ▼
+┌───────────────────┐
+│ 4. Async Processor│ ── Bounded queue + retry/dead-letter
+└─────────┬─────────┘
+          ▼
+┌───────────────────┐
+│ 3. Normalization  │ ── Unicode NFC, control char scrub, turn sort
+└─────────┬─────────┘
+          │
+          ├──────────────────────────┬──────────────────────────┐
+          ▼                          ▼                          ▼
+┌───────────────────┐    ┌──────────────────────┐   ┌───────────────────────┐
+│ 5. Deterministic  │    │ 7. Invariant Engine  │   │ 6. Semantic Evaluator │
+│   Policy Engine   │    │  (State transitions) │   │ (Optional / Fallible) │
+└─────────┬─────────┘    └──────────┬───────────┘   └──────────┬────────────┘
+          │                         │                          │ (timeout/error
+          └─────────────────────────┴──────────────────────────┘  isolated)
+                                    ▼
+                        ┌───────────────────────┐
+                        │ 8. Risk Classification│ ── Fail-closed on critical error
+                        └───────────┬───────────┘
+                                    ▼
+                        ┌───────────────────────┐
+                        │ 9. Audit & Evidence   │──▶ PostgreSQL 16 (append-only)
+                        └───────────────────────┘
+```
+
+---
+
+## 4. Core Architectural Decisions
+
+### 4.1 Deterministic Policy Evaluation Independent of LLM Evaluation
+- Deterministic checks (policy rules + state invariants) execute synchronously in memory with zero external network calls, guaranteeing repeatability under a pinned `policy_version`.
+- The LLM-based Semantic Safety Evaluator runs behind an explicit `SemanticEvaluatorProtocol` with strict timeouts (`SENTINELVOICE_LLM_EVALUATOR_TIMEOUT_SECONDS`), schema validation of outputs, and circuit-breaking.
+- If the LLM times out, returns malformed JSON, or is disabled, deterministic policy and invariant checks **still complete and enforce safety**. The verdict records `semantic_status = DEGRADED | DISABLED` rather than failing silently or letting unsafe calls pass.
+
+### 4.2 Event Idempotency Enforcement
+- Every submitted event carries an explicit `(source_system, idempotency_key)` pair (plus payload SHA-256 hash).
+- PostgreSQL enforces `UNIQUE (source_system, idempotency_key)`.
+- Retried identical payloads return the original `event_id` and status without creating duplicate audit records.
+- Reusing an `idempotency_key` with a **different** payload hash is rejected (`409 Conflict`) to prevent silent event tampering.
+
+### 4.3 Durable Audit Persistence & Crash-Recovery Expectations
+- **Write-ahead transactional outbox (Phase 1):** Every accepted `POST /v1/events` request persists both `ingestion_events` and `outbox_events` inside a single PostgreSQL ACID transaction (`INSERT ... ON CONFLICT DO NOTHING` on `(source_system, idempotency_key)` + `outbox_events` insert) **before** HTTP `202 Accepted` is returned.
+- **Delivery Semantics (At-Least-Once, Not Exactly-Once):** The PostgreSQL outbox provides **at-least-once** dispatch semantics. True exactly-once distributed processing across worker crashes is intentionally **not** claimed: if a worker finishes an external side effect or evaluation and crashes immediately before `mark_completed` commits, another worker will reclaim the event once its lease expires. Instead, Phase 2 downstream audit persistence enforces idempotent effective-once storage via `UNIQUE (ingestion_event_id)` on `audit_records`.
+- **Processing Leases, Fencing Tokens & Crash Recovery:**
+  - `claim_pending_events` uses `SELECT ... FOR UPDATE SKIP LOCKED` to claim due rows (`status IN ('pending', 'retrying') AND next_attempt_at <= now_utc`) as well as stranded rows whose processing lease has expired (`status = 'processing' AND locked_until <= now_utc`).
+  - Each claim assigns `locked_until = now_utc + SENTINELVOICE_OUTBOX_LEASE_SECONDS` and a fresh `lease_token` (`UUID`).
+  - `mark_completed` and `mark_retry_or_dead_letter` lock the row (`FOR UPDATE`), require `status = 'processing'`, and verify `row.lease_token == lease_token`. Any stale worker whose lease was reclaimed fails with `OutboxLeaseLostError` (`InvalidOutboxTransitionError` for non-processing states), preventing stale-worker state corruption.
+- **Retry & Dead-Letter State Machine:**
+  - Transient failures call `mark_retry_or_dead_letter(max_attempts >= 1, next_attempt_at, error_code)`: `attempt_count` increments, `locked_until` and `lease_token` clear, and a sanitized `last_error_code` (max 64 safe chars, never raw credentials or exception text) is stored.
+  - While `attempt_count < max_attempts`, the event moves to `retrying` and is ineligible until `next_attempt_at <= now_utc`.
+  - Once `attempt_count >= max_attempts`, the event moves terminally to `dead_letter` (alongside `ingestion_events.status = 'dead_letter'`) and is never automatically reclaimed.
+  - Completed (`completed`) and dead-letter (`dead_letter`) events are terminal and cannot be reclaimed.
+- **Immutable audit trail (Phase 2):** Completed evaluations insert into `audit_records` and `violation_evidences` in a single atomic transaction alongside updating `ingestion_events.status = COMPLETED`.
+
+### 4.4 Asynchronous Processing, Concurrency & Failures
+- Ingestion decouples HTTP response latency from evaluation latency using a bounded `asyncio.Queue` (`SENTINELVOICE_QUEUE_MAX_SIZE`) consumed by `SENTINELVOICE_WORKER_CONCURRENCY` workers.
+- Backpressure: When the in-memory queue is full, ingestion still persists the event or returns `503 Service Unavailable` with `Retry-After` (configurable; Phase 1 will benchmark queue vs DB-backed outbox polling).
+- Transient failures (e.g., DB connection blip) trigger bounded exponential backoff (`SENTINELVOICE_MAX_RETRY_ATTEMPTS`). Permanent or exhausted failures transition the event to `FAILED_TERMINAL` / `DEAD_LETTER` and emit a fail-closed critical audit record when `SENTINELVOICE_FAIL_CLOSED_ON_CRITICAL_ERROR=true`.
+
+### 4.5 Scaling to 100,000 Daily Calls (Design Envelope)
+- **Workload math (analytical target, not measured):**
+  - 100,000 calls/day ≈ 1.16 calls/sec average.
+  - Assuming an average call has 10–20 turns (if evaluated at call-end as 1 transcript payload, that is ~1.16 events/sec average; with a 10x–20x peak-hour burst factor, peak load is ~12–25 calls/sec).
+  - If streaming turn-by-turn (say 20 events/call), average is ~23 events/sec and 10x peak is ~230 events/sec.
+- A single stateless FastAPI + Uvicorn worker process with asyncpg connection pooling (`pool_size=20`) and in-process deterministic evaluation is architected to absorb this envelope once Phase 1 persistence and workers are implemented and benchmarked via Locust.
+
+### 4.6 Components Needing Horizontal Scaling at 10x Workload (1,000,000 calls/day)
+At 10x scale (~120–250 calls/sec peak or ~2,300 turn-events/sec peak):
+1. **Asynchronous Processing Workers:** Extract from in-process `asyncio.Queue` to horizontally scaled stateless worker pods backed by a durable broker or partitioned PostgreSQL `SKIP LOCKED` queue / Kafka / Redis Streams.
+2. **Semantic Safety Evaluator:** Offload to an isolated rate-limited worker pool with dedicated GPU/API concurrency quotas so LLM tail latency never stalls deterministic evaluation.
+3. **Persistence Layer:** Partition `audit_records` and `ingestion_events` by time (`created_at` monthly/daily range partitions), add read replicas for audit query/dashboard reads, and introduce PgBouncer connection pooling.
+4. **API Gateway:** Run multiple stateless FastAPI replicas behind a load balancer.
+
+### 4.7 Intentionally Postponed Decisions (Deferred to Phase 1+)
+- **External message broker (Kafka / RabbitMQ):** Deferred until single-node AsyncIO + PostgreSQL outbox benchmarks demonstrate a concrete bottleneck.
+- **Concrete SQLAlchemy Alembic migrations & table DDL:** Deferred to Phase 1 when persistence models are finalized.
+- **Authentication / RBAC / mTLS implementation:** Modeled in the threat model and API gateway boundary; concrete JWT/API-key middleware is scheduled for Phase 1.
+- **React + TypeScript Audit Dashboard:** Scheduled for a dedicated later frontend phase.
+- **Live LLM provider SDK integration:** Deferred until deterministic policy + invariant engines are verified; Semantic Safety Evaluator starts behind an abstract `Protocol` with a deterministic/stubbed disabled implementation.

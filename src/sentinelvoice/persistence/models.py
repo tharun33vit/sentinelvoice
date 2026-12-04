@@ -1,0 +1,138 @@
+"""SQLAlchemy 2 asynchronous ORM models for PostgreSQL 16 persistence."""
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+POSTGRES_NAMING_CONVENTION: dict[str, str] = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+_VALID_STATUS_SQL = "status IN ('pending', 'processing', 'retrying', 'completed', 'dead_letter')"
+_VALID_EVENT_TYPE_SQL = (
+    "event_type IN ("
+    "'conversation.started', "
+    "'conversation.turn', "
+    "'conversation.completed', "
+    "'conversation.escalated'"
+    ")"
+)
+
+
+class Base(DeclarativeBase):
+    """Declarative base with deterministic constraint naming conventions."""
+
+    metadata = MetaData(naming_convention=POSTGRES_NAMING_CONVENTION)
+
+
+class IngestionEventORM(Base):
+    """Durable write-ahead log of accepted voice-agent conversation events."""
+
+    __tablename__ = "ingestion_events"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    source_system: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    conversation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "source_system",
+            "idempotency_key",
+            name="uq_ingestion_events_source_idempotency",
+        ),
+        CheckConstraint(_VALID_STATUS_SQL, name="status_valid"),
+        CheckConstraint(_VALID_EVENT_TYPE_SQL, name="event_type_valid"),
+        CheckConstraint("char_length(payload_digest) = 64", name="payload_digest_len"),
+        Index("ix_ingestion_events_conversation_id", "conversation_id"),
+        Index("ix_ingestion_events_status_created_at", "status", "created_at"),
+        Index("ix_ingestion_events_occurred_at", "occurred_at"),
+        Index("ix_ingestion_events_received_at", "received_at"),
+    )
+
+
+class OutboxEventORM(Base):
+    """Transactional outbox record guaranteeing durable asynchronous dispatch."""
+
+    __tablename__ = "outbox_events"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    ingestion_event_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("ingestion_events.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "ingestion_event_id",
+            name="uq_outbox_events_ingestion_event_id",
+        ),
+        CheckConstraint("attempt_count >= 0", name="attempt_count_nonneg"),
+        CheckConstraint(_VALID_STATUS_SQL, name="status_valid"),
+        CheckConstraint(_VALID_EVENT_TYPE_SQL, name="event_type_valid"),
+        CheckConstraint(
+            "(status = 'processing' AND locked_until IS NOT NULL AND lease_token IS NOT NULL) "
+            "OR (status <> 'processing' AND locked_until IS NULL AND lease_token IS NULL)",
+            name="lease_consistency",
+        ),
+        Index("ix_outbox_events_pending_lookup", "status", "next_attempt_at", "created_at"),
+        Index(
+            "ix_outbox_events_processing_lease",
+            "locked_until",
+            "created_at",
+            postgresql_where=text("status = 'processing'"),
+        ),
+    )

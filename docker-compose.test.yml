@@ -1,0 +1,39 @@
+# Isolated PostgreSQL 16 test database & test runner configuration for CI / Docker hosts
+services:
+  postgres-test:
+    image: postgres:16.6-alpine
+    container_name: sentinelvoice-postgres-test
+    environment:
+      POSTGRES_USER: sentinelvoice_test
+      POSTGRES_PASSWORD: sentinelvoice_test_pw
+      POSTGRES_DB: sentinelvoice_test
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinelvoice_test -d sentinelvoice_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sentinelvoice-test-runner
+    user: root
+    environment:
+      SENTINELVOICE_ENV: test
+      SENTINELVOICE_DATABASE_URL: postgresql+asyncpg://sentinelvoice_test:sentinelvoice_test_pw@postgres-test:5432/sentinelvoice_test
+      SENTINELVOICE_TEST_DATABASE_URL: postgresql+asyncpg://sentinelvoice_test:sentinelvoice_test_pw@postgres-test:5432/sentinelvoice_test
+    volumes:
+      - .:/app
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements-dev.txt
+      && pip install --no-cache-dir --no-deps --no-build-isolation -e .
+      && alembic upgrade head
+      && pytest -v -m 'integration or concurrency'"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
