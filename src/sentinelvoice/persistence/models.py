@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -37,6 +38,10 @@ _VALID_EVENT_TYPE_SQL = (
     "'conversation.escalated'"
     ")"
 )
+_VALID_CONVERSATION_STATE_LIST = (
+    "('created', 'active', 'escalation_pending', 'handed_off', 'completed', 'aborted')"
+)
+_VALID_CONVERSATION_STATE_SQL = f"current_state IN {_VALID_CONVERSATION_STATE_LIST}"
 
 
 class Base(DeclarativeBase):
@@ -181,4 +186,103 @@ class OutboxProcessingReceiptORM(Base):
             "outbox_event_id",
             name="uq_receipts_outbox_event_id",
         ),
+    )
+
+
+class ConversationORM(Base):
+    """Persistent conversation aggregate with optimistic state_version concurrency."""
+
+    __tablename__ = "conversations"
+
+    conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    current_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    state_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    last_processed_turn_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    caller_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    disclosure_provided: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    explicit_confirmation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    escalation_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(_VALID_CONVERSATION_STATE_SQL, name="state_valid"),
+        CheckConstraint("state_version >= 1", name="state_version_pos"),
+        CheckConstraint(
+            "last_processed_turn_index IS NULL OR last_processed_turn_index >= 0",
+            name="turn_index_nonneg",
+        ),
+        Index("ix_conversations_current_state", "current_state"),
+        Index("ix_conversations_updated_at", "updated_at"),
+    )
+
+
+class ConversationStateTransitionORM(Base):
+    """Immutable audit trail of conversation lifecycle transitions."""
+
+    __tablename__ = "conversation_state_transitions"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey(
+            "conversations.conversation_id",
+            name="fk_conv_transitions_conv_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    previous_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    new_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    transition_reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    triggering_event_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    state_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    turn_index_snapshot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "conversation_id",
+            "state_version",
+            name="uq_conv_transitions_conv_version",
+        ),
+        UniqueConstraint(
+            "triggering_event_id",
+            name="uq_conv_transitions_trigger_event_id",
+        ),
+        CheckConstraint(
+            f"previous_state IS NULL OR previous_state IN {_VALID_CONVERSATION_STATE_LIST}",
+            name="prev_state_valid",
+        ),
+        CheckConstraint(
+            f"new_state IN {_VALID_CONVERSATION_STATE_LIST}",
+            name="new_state_valid",
+        ),
+        CheckConstraint("state_version >= 1", name="state_version_pos"),
+        CheckConstraint(
+            "turn_index_snapshot IS NULL OR turn_index_snapshot >= 0",
+            name="turn_snapshot_nonneg",
+        ),
+        Index("ix_conv_transitions_conv_occurred", "conversation_id", "occurred_at"),
     )

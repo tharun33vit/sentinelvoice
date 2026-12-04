@@ -1,10 +1,13 @@
 """Shared immutable domain contracts and typed error hierarchy."""
 
 from sentinelvoice.domain.errors import (
+    ConversationNotFoundError,
     CriticalSafetyEvaluationError,
     DatabaseUnavailableError,
     IdempotencyConflictError,
+    InvalidConversationTransitionError,
     InvalidOutboxTransitionError,
+    InvariantViolationError,
     MalformedJsonError,
     MissingIdempotencyKeyError,
     OutboxLeaseLostError,
@@ -13,7 +16,9 @@ from sentinelvoice.domain.errors import (
     PermanentValidationError,
     RetryableHandlerError,
     SentinelVoiceError,
+    StateVersionConflictError,
     TransientProcessingError,
+    TurnOrderingError,
     UnsupportedEventTypeError,
 )
 from sentinelvoice.domain.models import (
@@ -39,6 +44,7 @@ from sentinelvoice.domain.models import (
 
 __all__ = [
     "AuditRecord",
+    "ConversationNotFoundError",
     "ConversationTurn",
     "CriticalSafetyEvaluationError",
     "DatabaseUnavailableError",
@@ -46,8 +52,10 @@ __all__ = [
     "EventType",
     "IdempotencyConflictError",
     "IngestionReceipt",
+    "InvalidConversationTransitionError",
     "InvalidOutboxTransitionError",
     "InvariantResult",
+    "InvariantViolationError",
     "MalformedJsonError",
     "MissingIdempotencyKeyError",
     "NormalizedConversationEvent",
@@ -67,7 +75,9 @@ __all__ = [
     "SentinelVoiceError",
     "Severity",
     "SpeakerRole",
+    "StateVersionConflictError",
     "TransientProcessingError",
+    "TurnOrderingError",
     "UnsupportedEventTypeError",
     "ViolationEvidence",
 ]

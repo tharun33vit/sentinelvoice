@@ -123,3 +123,59 @@ class PermanentHandlerError(PermanentValidationError):
         error_code: str = "HANDLER_PERMANENT_ERROR",
     ) -> None:
         super().__init__(message, error_code=error_code)
+
+
+class ConversationNotFoundError(SentinelVoiceError):
+    """Raised when a conversation aggregate does not exist in persistence."""
+
+    def __init__(self, conversation_id: str) -> None:
+        super().__init__(
+            f"Conversation '{conversation_id}' was not found.",
+            error_code="CONVERSATION_NOT_FOUND",
+        )
+
+
+class InvalidConversationTransitionError(PermanentValidationError):
+    """Raised when a requested conversation lifecycle state transition is forbidden."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "INVALID_CONVERSATION_TRANSITION",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class TurnOrderingError(PermanentValidationError):
+    """Raised on duplicate, out-of-order, or non-monotonic conversation turns."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "TURN_ORDERING_VIOLATION",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class InvariantViolationError(PermanentValidationError):
+    """Raised when one or more conversation safety invariants fail (fail-closed)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "CONVERSATION_INVARIANT_VIOLATION",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class StateVersionConflictError(TransientProcessingError):
+    """Raised on optimistic concurrency state_version mismatch during state update."""
+
+    def __init__(
+        self,
+        message: str = "Conversation state_version conflict; state was modified concurrently.",
+    ) -> None:
+        super().__init__(message, error_code="STATE_VERSION_CONFLICT")

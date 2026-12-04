@@ -3,8 +3,9 @@
 **Deterministic-first AI Voice Agent Safety & Invariant Verification Platform**  
 *Yubi Engineering Campus Challenge — Problem 4*
 
-> **Current Stage:** Phase 1 Complete (Hardened Ingestion, Unicode NFC Normalization, PostgreSQL 16 ORM, Async Alembic Migrations `0001`–`0002`, and Lease-Fenced Transactional Outbox).  
-> Policy rule execution, invariant state-machine execution, and 100k/day Locust simulation are scheduled for Phase 2.
+> **Current Stage:** Phase 2, Stage 6 (Hardened Ingestion, Async Outbox Worker with Leases & Receipts, Deterministic Safety Policy Engine, and Conversation State-Machine Invariants `INV-A`–`INV-G` with PostgreSQL Optimistic Concurrency; Alembic Migrations `0001`–`0004`).
+>
+> Persistent audit-record assembly (`audit_records`), LLM semantic evaluation, and 100k/day Locust simulation remain scheduled for subsequent stages.
 
 ---
 

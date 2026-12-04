@@ -11,11 +11,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from sentinelvoice.domain.errors import (
+    ConversationNotFoundError,
     DatabaseUnavailableError,
     IdempotencyConflictError,
     InvalidOutboxTransitionError,
     OutboxLeaseLostError,
     PermanentValidationError,
+    StateVersionConflictError,
 )
 from sentinelvoice.domain.models import (
     EventStatus,
@@ -25,8 +27,16 @@ from sentinelvoice.domain.models import (
     OutboxRecord,
     OutboxStatus,
 )
+from sentinelvoice.invariant_engine.models import (
+    ConversationAggregate,
+    ConversationState,
+    ConversationTransitionAuditRecord,
+    ConversationTransitionOutcome,
+)
 from sentinelvoice.persistence.interfaces import OutboxClaimBatch
 from sentinelvoice.persistence.models import (
+    ConversationORM,
+    ConversationStateTransitionORM,
     IngestionEventORM,
     OutboxEventORM,
     OutboxProcessingReceiptORM,
@@ -513,5 +523,297 @@ class PostgresProcessingReceiptRepository:
                     )
                     inserted = (await session.execute(stmt)).scalar_one_or_none()
                     return inserted is not None
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+
+def _conv_orm_to_aggregate(row: ConversationORM) -> ConversationAggregate:
+    """Map ConversationORM row into immutable ConversationAggregate."""
+    return ConversationAggregate(
+        conversation_id=row.conversation_id,
+        agent_id=row.agent_id,
+        current_state=ConversationState(row.current_state),
+        state_version=row.state_version,
+        last_processed_turn_index=row.last_processed_turn_index,
+        caller_verified=row.caller_verified,
+        disclosure_provided=row.disclosure_provided,
+        explicit_confirmation=row.explicit_confirmation,
+        escalation_requested=row.escalation_requested,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _transition_orm_to_record(
+    row: ConversationStateTransitionORM,
+) -> ConversationTransitionAuditRecord:
+    """Map ConversationStateTransitionORM row into immutable audit record."""
+    return ConversationTransitionAuditRecord(
+        id=row.id,
+        conversation_id=row.conversation_id,
+        previous_state=ConversationState(row.previous_state) if row.previous_state else None,
+        new_state=ConversationState(row.new_state),
+        transition_reason_code=row.transition_reason_code,
+        triggering_event_id=row.triggering_event_id,
+        state_version=row.state_version,
+        turn_index_snapshot=row.turn_index_snapshot,
+        occurred_at=row.occurred_at,
+        created_at=row.created_at,
+    )
+
+
+class PostgresConversationRepository:
+    """Authoritative PostgreSQL repository with optimistic state_version CAS & audit trail."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def get_aggregate(self, conversation_id: str) -> ConversationAggregate | None:
+        """Fetch current ConversationAggregate or None if absent."""
+        try:
+            async with self._session_factory() as session:
+                stmt = select(ConversationORM).where(
+                    ConversationORM.conversation_id == conversation_id
+                )
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                return _conv_orm_to_aggregate(row) if row is not None else None
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def get_transition_history(
+        self, conversation_id: str
+    ) -> tuple[ConversationTransitionAuditRecord, ...]:
+        """Return immutable transition audit records ordered by state_version ascending."""
+        try:
+            async with self._session_factory() as session:
+                stmt = (
+                    select(ConversationStateTransitionORM)
+                    .where(ConversationStateTransitionORM.conversation_id == conversation_id)
+                    .order_by(ConversationStateTransitionORM.state_version.asc())
+                )
+                rows = (await session.execute(stmt)).scalars().all()
+                return tuple(_transition_orm_to_record(row) for row in rows)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def _get_idempotent_replay(
+        self,
+        *,
+        session: AsyncSession,
+        conversation_id: str,
+        triggering_event_id: UUID,
+    ) -> ConversationTransitionOutcome | None:
+        """Return existing outcome if triggering_event_id was already durably applied."""
+        existing_tx = (
+            await session.execute(
+                select(ConversationStateTransitionORM).where(
+                    ConversationStateTransitionORM.triggering_event_id == triggering_event_id
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_tx is None:
+            return None
+        if existing_tx.conversation_id != conversation_id:
+            raise IdempotencyConflictError(
+                "triggering_event_id was already recorded for a different conversation."
+            )
+        agg_row = (
+            await session.execute(
+                select(ConversationORM).where(ConversationORM.conversation_id == conversation_id)
+            )
+        ).scalar_one()
+        return ConversationTransitionOutcome(
+            aggregate=_conv_orm_to_aggregate(agg_row),
+            audit_record=_transition_orm_to_record(existing_tx),
+            invariant_results=(),
+            policy_decision=None,
+            deduplicated=True,
+        )
+
+    async def create_conversation_atomic(
+        self,
+        *,
+        conversation_id: str,
+        agent_id: str,
+        triggering_event_id: UUID,
+        occurred_at_utc: datetime,
+        transition_reason_code: str = "CONVERSATION_CREATED",
+        caller_verified: bool = False,
+        disclosure_provided: bool = False,
+        explicit_confirmation: bool = False,
+        escalation_requested: bool = False,
+    ) -> ConversationTransitionOutcome:
+        """Atomically insert CREATED aggregate and initial transition audit row."""
+        utc_occurred = _require_utc(occurred_at_utc, field_name="occurred_at_utc")
+        clean_reason = _sanitize_error_code(transition_reason_code)
+
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    replay = await self._get_idempotent_replay(
+                        session=session,
+                        conversation_id=conversation_id,
+                        triggering_event_id=triggering_event_id,
+                    )
+                    if replay is not None:
+                        return replay
+
+                    insert_stmt = (
+                        pg_insert(ConversationORM)
+                        .values(
+                            conversation_id=conversation_id,
+                            agent_id=agent_id,
+                            current_state=ConversationState.CREATED.value,
+                            state_version=1,
+                            last_processed_turn_index=None,
+                            caller_verified=caller_verified,
+                            disclosure_provided=disclosure_provided,
+                            explicit_confirmation=explicit_confirmation,
+                            escalation_requested=escalation_requested,
+                        )
+                        .on_conflict_do_nothing(index_elements=["conversation_id"])
+                        .returning(ConversationORM)
+                    )
+                    inserted_conv = (await session.execute(insert_stmt)).scalar_one_or_none()
+                    if inserted_conv is None:
+                        # Re-check replay in case a concurrent worker committed triggering_event_id
+                        concurrent_replay = await self._get_idempotent_replay(
+                            session=session,
+                            conversation_id=conversation_id,
+                            triggering_event_id=triggering_event_id,
+                        )
+                        if concurrent_replay is not None:
+                            return concurrent_replay
+                        raise StateVersionConflictError(
+                            f"Conversation '{conversation_id}' already exists."
+                        )
+
+                    tx_row = ConversationStateTransitionORM(
+                        id=uuid4(),
+                        conversation_id=conversation_id,
+                        previous_state=None,
+                        new_state=ConversationState.CREATED.value,
+                        transition_reason_code=clean_reason,
+                        triggering_event_id=triggering_event_id,
+                        state_version=1,
+                        turn_index_snapshot=None,
+                        occurred_at=utc_occurred,
+                    )
+                    session.add(tx_row)
+                    await session.flush()
+                    await session.refresh(tx_row)
+
+                    return ConversationTransitionOutcome(
+                        aggregate=_conv_orm_to_aggregate(inserted_conv),
+                        audit_record=_transition_orm_to_record(tx_row),
+                        invariant_results=(),
+                        policy_decision=None,
+                        deduplicated=False,
+                    )
+        except (IdempotencyConflictError, StateVersionConflictError):
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def apply_transition_cas(
+        self,
+        *,
+        conversation_id: str,
+        expected_state_version: int,
+        new_state: ConversationState,
+        last_processed_turn_index: int | None,
+        caller_verified: bool,
+        disclosure_provided: bool,
+        explicit_confirmation: bool,
+        escalation_requested: bool,
+        triggering_event_id: UUID,
+        transition_reason_code: str,
+        occurred_at_utc: datetime,
+    ) -> ConversationTransitionOutcome:
+        """Atomically advance conversation state with state_version CAS and audit history."""
+        utc_occurred = _require_utc(occurred_at_utc, field_name="occurred_at_utc")
+        clean_reason = _sanitize_error_code(transition_reason_code)
+
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    replay = await self._get_idempotent_replay(
+                        session=session,
+                        conversation_id=conversation_id,
+                        triggering_event_id=triggering_event_id,
+                    )
+                    if replay is not None:
+                        return replay
+
+                    existing_row = (
+                        await session.execute(
+                            select(ConversationORM).where(
+                                ConversationORM.conversation_id == conversation_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if existing_row is None:
+                        raise ConversationNotFoundError(conversation_id)
+
+                    previous_state = existing_row.current_state
+
+                    cas_stmt = (
+                        update(ConversationORM)
+                        .where(
+                            ConversationORM.conversation_id == conversation_id,
+                            ConversationORM.state_version == expected_state_version,
+                        )
+                        .values(
+                            current_state=new_state.value,
+                            state_version=expected_state_version + 1,
+                            last_processed_turn_index=last_processed_turn_index,
+                            caller_verified=caller_verified,
+                            disclosure_provided=disclosure_provided,
+                            explicit_confirmation=explicit_confirmation,
+                            escalation_requested=escalation_requested,
+                            updated_at=func.now(),
+                        )
+                        .returning(ConversationORM)
+                    )
+                    updated_conv = (await session.execute(cas_stmt)).scalar_one_or_none()
+                    if updated_conv is None:
+                        # If a concurrent worker committed the exact same event, treat as replay.
+                        concurrent_replay = await self._get_idempotent_replay(
+                            session=session,
+                            conversation_id=conversation_id,
+                            triggering_event_id=triggering_event_id,
+                        )
+                        if concurrent_replay is not None:
+                            return concurrent_replay
+                        raise StateVersionConflictError()
+
+                    tx_row = ConversationStateTransitionORM(
+                        id=uuid4(),
+                        conversation_id=conversation_id,
+                        previous_state=previous_state,
+                        new_state=new_state.value,
+                        transition_reason_code=clean_reason,
+                        triggering_event_id=triggering_event_id,
+                        state_version=updated_conv.state_version,
+                        turn_index_snapshot=last_processed_turn_index,
+                        occurred_at=utc_occurred,
+                    )
+                    session.add(tx_row)
+                    await session.flush()
+                    await session.refresh(tx_row)
+
+                    return ConversationTransitionOutcome(
+                        aggregate=_conv_orm_to_aggregate(updated_conv),
+                        audit_record=_transition_orm_to_record(tx_row),
+                        invariant_results=(),
+                        policy_decision=None,
+                        deduplicated=False,
+                    )
+        except (
+            ConversationNotFoundError,
+            IdempotencyConflictError,
+            StateVersionConflictError,
+        ):
+            raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc

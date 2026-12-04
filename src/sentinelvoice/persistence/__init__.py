@@ -3,6 +3,7 @@
 from sentinelvoice.persistence.engine import build_async_engine, build_session_factory
 from sentinelvoice.persistence.interfaces import (
     AuditRepositoryProtocol,
+    ConversationRepositoryProtocol,
     IngestionRepositoryProtocol,
     OutboxClaimBatch,
     OutboxRepositoryProtocol,
@@ -10,11 +11,14 @@ from sentinelvoice.persistence.interfaces import (
 )
 from sentinelvoice.persistence.models import (
     Base,
+    ConversationORM,
+    ConversationStateTransitionORM,
     IngestionEventORM,
     OutboxEventORM,
     OutboxProcessingReceiptORM,
 )
 from sentinelvoice.persistence.repositories import (
+    PostgresConversationRepository,
     PostgresIngestionRepository,
     PostgresOutboxRepository,
     PostgresProcessingReceiptRepository,
@@ -23,12 +27,16 @@ from sentinelvoice.persistence.repositories import (
 __all__ = [
     "AuditRepositoryProtocol",
     "Base",
+    "ConversationORM",
+    "ConversationRepositoryProtocol",
+    "ConversationStateTransitionORM",
     "IngestionEventORM",
     "IngestionRepositoryProtocol",
     "OutboxClaimBatch",
     "OutboxEventORM",
     "OutboxProcessingReceiptORM",
     "OutboxRepositoryProtocol",
+    "PostgresConversationRepository",
     "PostgresIngestionRepository",
     "PostgresOutboxRepository",
     "PostgresProcessingReceiptRepository",

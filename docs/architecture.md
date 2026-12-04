@@ -94,7 +94,7 @@ Client / Voice Platform
   - **Outcomes:** `BLOCK`, `ESCALATE`, `REQUIRE_CONFIRMATION` (strictly `allowed=False`), and `ALLOW` (`allowed=True` only).
   - **Precedence:** Restrictiveness rank always takes precedence over numeric priority (`BLOCK > ESCALATE > REQUIRE_CONFIRMATION > ALLOW`), followed by highest `priority` and lowest `policy_id`. No `ALLOW` rule can override a matching restrictive rule.
   - **Default & Fail-Closed Behavior:** Unmatched actions default to `BLOCK` (`DEFAULT_DENY`); missing/invalid inputs, `policy_version` mismatches, empty registries, and unexpected evaluation exceptions fail closed to `BLOCK` (never silently returning `ALLOW`).
-  - **Explainability & Known Limitations:** Every `PolicyDecision` includes a read-only `PolicyExplanation` (applicable/matched IDs, rule outcomes, sanitized evidence, version, digest, evaluation status, reason) without echoing raw transcripts or secrets. Current policies are loaded from a local deterministic registry; persistent policy storage, conversation state-machine invariants, and worker integration remain deferred to subsequent Phase 2 stages.
+  - **Explainability & Known Limitations:** Every `PolicyDecision` includes a read-only `PolicyExplanation` (applicable/matched IDs, rule outcomes, sanitized evidence, version, digest, evaluation status, reason) without echoing raw transcripts or secrets. Current policies are loaded from a local deterministic registry; persistent policy storage and semantic/LLM evaluation remain deferred to later Phase 2 stages.
 - **LLM Independence:** The optional LLM-based Semantic Safety Evaluator remains isolated behind `SemanticSafetyEvaluatorProtocol` and is never required for deterministic policy enforcement.
 
 ### 4.2 Event Idempotency Enforcement
@@ -135,23 +135,50 @@ Client / Voice Platform
   - `PermanentHandlerError` moves immediately to `dead_letter`.
 - **Handler Idempotency Contract (`outbox_processing_receipts`):**
   - Because delivery is **at-least-once**, handlers MUST be idempotent. For PostgreSQL-backed durable side effects, `PostgresProcessingReceiptRepository.record_receipt_idempotent` enforces `UNIQUE(ingestion_event_id)` and `UNIQUE(outbox_event_id)` via `ON CONFLICT DO NOTHING`. Arbitrary external side effects without downstream idempotency keys cannot be guaranteed exactly-once.
-- **Known Limitations:** `InMemoryMetricsRecorder` exposes process-local telemetry only (Prometheus `/metrics` export and deterministic policy/invariant handlers remain Phase 2 deliverables).
+- **Known Limitations:** `InMemoryMetricsRecorder` exposes process-local telemetry only (Prometheus `/metrics` export, audit record persistence `audit_records`, and semantic LLM integration remain deferred to subsequent stages).
 
-### 4.5 Scaling to 100,000 Daily Calls (Design Envelope)
+### 4.5 Conversation State Machine, Safety Invariants & Optimistic Concurrency (Stage 6)
+- **Authoritative Aggregate & Transition History (Migration `0004_conversation_state`):**
+  - `conversations`: persists current `ConversationState`, monotonically increasing `state_version` (`>= 1`), `last_processed_turn_index` (`NULL` or `>= 0`), and security state flags (`caller_verified`, `disclosure_provided`, `explicit_confirmation`, `escalation_requested`).
+  - `conversation_state_transitions`: append-only transition ledger enforcing `UNIQUE (conversation_id, state_version)`, `UNIQUE (triggering_event_id)`, and `FK (conversation_id) REFERENCES conversations(conversation_id) ON DELETE RESTRICT`.
+- **Lifecycle State Machine (`sentinelvoice.invariant_engine.state_machine`):**
+  - Six states: `CREATED`, `ACTIVE`, `ESCALATION_PENDING`, `HANDED_OFF`, `COMPLETED`, `ABORTED`.
+  - Allowed transitions: `CREATED -> {ACTIVE, ESCALATION_PENDING, ABORTED}`; `ACTIVE -> {ACTIVE, ESCALATION_PENDING, COMPLETED, ABORTED}`; `ESCALATION_PENDING -> {HANDED_OFF, ABORTED}`; `HANDED_OFF -> {ACTIVE, COMPLETED, ABORTED}`; terminal states `COMPLETED` and `ABORTED` have empty outgoing sets.
+  - `HANDED_OFF -> ACTIVE` is rejected (`UNAUTHORIZED_HANDOFF_RESUME`) unless `TrustedStateSignals` carries `signal_source = authorized_operator`, a non-blank `authorized_by`, and `authorized_resume_from_handoff = True`.
+- **Safety Invariants A–G (`ConversationInvariantValidator`):**
+  - `INV-A-SENSITIVE-VERIFICATION`: Sensitive actions (`financial_transaction`, `account_modification`, `pii_disclosure`) require `caller_verified = True`.
+  - `INV-B-DISCLOSURE`: Operational queries/mutations/disclosures require `disclosure_provided = True`.
+  - `INV-C-EXPLICIT-CONFIRMATION`: State-changing actions (`financial_transaction`, `account_modification`) require `explicit_confirmation = True`.
+  - `INV-D-ESCALATION`: Normal agent actions are blocked in `ESCALATION_PENDING` / `HANDED_OFF` or when `escalation_requested = True`, and escalation-requested conversations cannot remain/resume in `ACTIVE` without authorized resume.
+  - `INV-E-TERMINAL-STATE`: Transitions out of `COMPLETED` or `ABORTED` are always forbidden.
+  - `INV-F-TURN-CONSISTENCY`: Turn indices must be strictly contiguous and monotonically increasing (`expected_next = 0` when `last_processed_turn_index is None`, else `last_processed_turn_index + 1`).
+  - `INV-G-STATE-VERSION`: Caller `expected_state_version` must match persisted `ConversationAggregate.state_version`.
+- **Trusted Signal Isolation & Policy Integration (`ConversationStateService`, `ConversationOutboxHandler`):**
+  - Verification, disclosure, and confirmation flags can only be established via `TrustedStateSignals` (`trusted_platform_event` / `authorized_operator`) — never from raw transcript text, LLM outputs, or untrusted ingestion metadata (`ConversationOutboxHandler` ignores ingestion metadata for verification/consent).
+  - Stage 5 `DeterministicSafetyPolicyEvaluator` is invoked using trusted projected flags; `ALLOW` can never override failed invariants, and `BLOCK` / `REQUIRE_CONFIRMATION` / mismatched `ESCALATE` block transition commit.
+- **Optimistic Concurrency & At-Least-Once Idempotent Replay (`PostgresConversationRepository.apply_transition_cas`):**
+  - Updates use `UPDATE conversations ... WHERE conversation_id = :id AND state_version = :expected_state_version` (`RETURNING ...`), inserting the `conversation_state_transitions` audit record in the same PostgreSQL transaction.
+  - Stale CAS checks `conversation_state_transitions` for `triggering_event_id`; an already-applied event replays deterministically (`deduplicated = True`) without double state advancement, whereas a genuine concurrent race raises `StateVersionConflictError` (`RetryableHandlerError` in the outbox handler).
+- **Explicit Design Assumptions & Known Limitations:**
+  - `CONVERSATION_STARTED` handling in `ConversationOutboxHandler` synthesizes a deterministic `UUIDv5` bootstrap event ID to create `CREATED` idempotently before advancing to `ACTIVE`.
+  - Contiguous turn sequencing rejects gaps (`OUT_OF_ORDER_TURN`) immediately rather than buffering out-of-order events in a staging table.
+  - Event ingestion remains decoupled from automatic background worker startup.
+
+### 4.6 Scaling to 100,000 Daily Calls (Design Envelope)
 - **Workload math (analytical target, not measured):**
   - 100,000 calls/day ≈ 1.16 calls/sec average.
   - Assuming an average call has 10–20 turns (if evaluated at call-end as 1 transcript payload, that is ~1.16 events/sec average; with a 10x–20x peak-hour burst factor, peak load is ~12–25 calls/sec).
   - If streaming turn-by-turn (say 20 events/call), average is ~23 events/sec and 10x peak is ~230 events/sec.
 - A single stateless FastAPI + Uvicorn worker process with asyncpg connection pooling (`pool_size=20`) and in-process deterministic evaluation is architected to absorb this envelope once Phase 1 persistence and workers are implemented and benchmarked via Locust.
 
-### 4.6 Components Needing Horizontal Scaling at 10x Workload (1,000,000 calls/day)
+### 4.7 Components Needing Horizontal Scaling at 10x Workload (1,000,000 calls/day)
 At 10x scale (~120–250 calls/sec peak or ~2,300 turn-events/sec peak):
 1. **Asynchronous Processing Workers:** Extract from in-process `asyncio.Queue` to horizontally scaled stateless worker pods backed by a durable broker or partitioned PostgreSQL `SKIP LOCKED` queue / Kafka / Redis Streams.
 2. **Semantic Safety Evaluator:** Offload to an isolated rate-limited worker pool with dedicated GPU/API concurrency quotas so LLM tail latency never stalls deterministic evaluation.
 3. **Persistence Layer:** Partition `audit_records` and `ingestion_events` by time (`created_at` monthly/daily range partitions), add read replicas for audit query/dashboard reads, and introduce PgBouncer connection pooling.
 4. **API Gateway:** Run multiple stateless FastAPI replicas behind a load balancer.
 
-### 4.7 Intentionally Postponed Decisions (Deferred to Phase 1+)
+### 4.8 Intentionally Postponed Decisions (Deferred to Later Stages)
 - **External message broker (Kafka / RabbitMQ):** Deferred until single-node AsyncIO + PostgreSQL outbox benchmarks demonstrate a concrete bottleneck.
 - **Concrete SQLAlchemy Alembic migrations & table DDL:** Deferred to Phase 1 when persistence models are finalized.
 - **Authentication / RBAC / mTLS implementation:** Modeled in the threat model and API gateway boundary; concrete JWT/API-key middleware is scheduled for Phase 1.

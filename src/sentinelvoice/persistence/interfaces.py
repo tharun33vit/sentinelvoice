@@ -12,6 +12,12 @@ from sentinelvoice.domain.models import (
     OutboxRecord,
     OutboxStatus,
 )
+from sentinelvoice.invariant_engine.models import (
+    ConversationAggregate,
+    ConversationState,
+    ConversationTransitionAuditRecord,
+    ConversationTransitionOutcome,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,4 +136,52 @@ class AuditRepositoryProtocol(Protocol):
 
     async def get_by_event_id(self, event_id: UUID) -> AuditRecord | None:
         """Retrieve an audit record by its ingestion event ID."""
+        ...
+
+
+class ConversationRepositoryProtocol(Protocol):
+    """Authoritative PostgreSQL persistence contract for conversation aggregates."""
+
+    async def get_aggregate(self, conversation_id: str) -> ConversationAggregate | None:
+        """Fetch current ConversationAggregate or None if it does not exist."""
+        ...
+
+    async def get_transition_history(
+        self, conversation_id: str
+    ) -> tuple[ConversationTransitionAuditRecord, ...]:
+        """Return ordered immutable state-transition audit records for conversation_id."""
+        ...
+
+    async def create_conversation_atomic(
+        self,
+        *,
+        conversation_id: str,
+        agent_id: str,
+        triggering_event_id: UUID,
+        occurred_at_utc: datetime,
+        transition_reason_code: str = "CONVERSATION_CREATED",
+        caller_verified: bool = False,
+        disclosure_provided: bool = False,
+        explicit_confirmation: bool = False,
+        escalation_requested: bool = False,
+    ) -> ConversationTransitionOutcome:
+        """Atomically create a CREATED aggregate and initial transition audit record."""
+        ...
+
+    async def apply_transition_cas(
+        self,
+        *,
+        conversation_id: str,
+        expected_state_version: int,
+        new_state: ConversationState,
+        last_processed_turn_index: int | None,
+        caller_verified: bool,
+        disclosure_provided: bool,
+        explicit_confirmation: bool,
+        escalation_requested: bool,
+        triggering_event_id: UUID,
+        transition_reason_code: str,
+        occurred_at_utc: datetime,
+    ) -> ConversationTransitionOutcome:
+        """Atomically advance conversation state with state_version CAS and audit history."""
         ...
