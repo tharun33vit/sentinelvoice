@@ -95,7 +95,9 @@ class _InMemoryConversationRepo:
         disclosure_provided: bool = False,
         explicit_confirmation: bool = False,
         escalation_requested: bool = False,
+        session: object | None = None,
     ) -> ConversationTransitionOutcome:
+        _ = session
         if conversation_id in self.aggregates:
             for tx in self.history[conversation_id]:
                 if tx.triggering_event_id == triggering_event_id:
@@ -155,7 +157,9 @@ class _InMemoryConversationRepo:
         triggering_event_id: UUID,
         transition_reason_code: str,
         occurred_at_utc: datetime,
+        session: object | None = None,
     ) -> ConversationTransitionOutcome:
+        _ = session
         agg = self.aggregates.get(conversation_id)
         if agg is None:
             raise ConversationNotFoundError(conversation_id)
@@ -372,8 +376,75 @@ async def test_policy_allow_cannot_override_conversation_invariants() -> None:
     permissive_evaluator = DeterministicSafetyPolicyEvaluator(
         PolicyRegistry(policy_set_version="v1.0.0", policies=(permissive_policy,))
     )
+    from sentinelvoice.audit import (
+        GENESIS_HASH,
+        AuditActorType,
+        AuditEntryInput,
+        AuditWriteResult,
+        DurableAuditRecord,
+    )
+
+    class _UnitAuditStub:
+        async def record_event(
+            self, entry: AuditEntryInput, *, session: object | None = None
+        ) -> AuditWriteResult:
+            _ = session
+            ts = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
+            return AuditWriteResult(
+                record=DurableAuditRecord(
+                    audit_id=entry.event_id,
+                    chain_sequence=1,
+                    event_id=entry.event_id,
+                    conversation_id=entry.conversation_id,
+                    event_type=entry.event_type,
+                    actor_type=AuditActorType.INVARIANT_ENGINE,
+                    actor_reference="stub",
+                    reason_code=entry.reason_code,
+                    structured_evidence={},
+                    occurred_at=ts,
+                    recorded_at=ts,
+                    correlation_id="corr",
+                    idempotency_key=entry.idempotency_key,
+                    canonical_payload_digest="a" * 64,
+                    previous_hash=GENESIS_HASH,
+                    record_hash="b" * 64,
+                ),
+                deduplicated=False,
+            )
+
+        async def get_conversation_audit_trail(
+            self, conversation_id: str
+        ) -> tuple[DurableAuditRecord, ...]:
+            _ = conversation_id
+            return ()
+
+        async def get_correlation_audit_trail(
+            self, correlation_id: str
+        ) -> tuple[DurableAuditRecord, ...]:
+            _ = correlation_id
+            return ()
+
+        async def verify_chain(
+            self, *, from_sequence: int | None = None, limit: int | None = None
+        ) -> object:
+            raise NotImplementedError
+
+    from contextlib import asynccontextmanager
+
+    class _TestInMemoryUoW:
+        @asynccontextmanager
+        async def transaction(self) -> object:
+            yield None
+
+    audit_stub = _UnitAuditStub()
+    uow_stub = _TestInMemoryUoW()
     repo = _InMemoryConversationRepo()
-    service = ConversationStateService(repository=repo, policy_evaluator=permissive_evaluator)
+    service = ConversationStateService(
+        repository=repo,
+        policy_evaluator=permissive_evaluator,
+        audit_service=audit_stub,  # type: ignore[arg-type]
+        unit_of_work=uow_stub,  # type: ignore[arg-type]
+    )
     now = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
 
     await service.process_transition(
@@ -420,6 +491,8 @@ async def test_policy_allow_cannot_override_conversation_invariants() -> None:
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=audit_stub,  # type: ignore[arg-type]
+        unit_of_work=uow_stub,  # type: ignore[arg-type]
     )
     ok_outcome = await strict_service.process_transition(
         ConversationTransitionRequest(

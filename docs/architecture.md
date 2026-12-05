@@ -164,23 +164,48 @@ Client / Voice Platform
   - Contiguous turn sequencing rejects gaps (`OUT_OF_ORDER_TURN`) immediately rather than buffering out-of-order events in a staging table.
   - Event ingestion remains decoupled from automatic background worker startup.
 
-### 4.6 Scaling to 100,000 Daily Calls (Design Envelope)
+### 4.6 Durable Audit Persistence & Tamper-Evident Hash Chain (Stage 7)
+- **PostgreSQL Schema (Migration `0005_durable_audit_trail`):**
+  - `audit_chain_head`: singleton row anchor (`chain_id = 'global'`, `head_sequence`, `head_hash`) initialized to `0` and `GENESIS_HASH` (`"0" * 64`).
+  - `audit_records`: append-only ledger enforcing `UNIQUE (chain_sequence)`, `UNIQUE (idempotency_key)`, `UNIQUE (record_hash)`, `FK (ingestion_event_id)` / `FK (outbox_event_id)` (`ON DELETE RESTRICT`), `CHECK` constraints on the 13 `AuditEventCategory` values and 9 `AuditActorType` values, plus indexes on `(conversation_id, chain_sequence)`, `(correlation_id, chain_sequence)`, `(event_type, recorded_at)`, and `(event_id)`.
+  - Conversation lifecycle transitions remain in `conversation_state_transitions` (`0004`) without duplicating aggregate state history.
+- **Canonical Serialization & SHA-256 Chain (`sentinelvoice.audit.hash_chain`):**
+  - `canonical_payload_digest`: SHA-256 over deterministic sorted compact JSON (`audit-content-v1`, RFC 8259 rejecting `NaN`/`Infinity`, UTC microsecond timestamps) excluding mutable/assigned sequence metadata (`chain_sequence`, `recorded_at`, `audit_id`, `previous_hash`, `record_hash`).
+  - `record_hash`: SHA-256 over `audit-chain-v1` binding `audit_id`, `chain_sequence`, `recorded_at`, `canonical_payload_digest`, and `previous_hash` (`GENESIS_HASH = "0" * 64` for `chain_sequence == 1`).
+- **Chain-Head Concurrency & Atomic Rollback (`PostgresAuditRepository`):**
+  - No in-memory chain head exists; PostgreSQL `SELECT ... FOR UPDATE` on `audit_chain_head WHERE chain_id = 'global'` strictly serializes concurrent writers.
+  - Inside one ACID transaction: pre-check `idempotency_key` -> acquire `'global'` lock -> re-check `idempotency_key` -> compute `chain_sequence = head_sequence + 1` and `record_hash` -> `INSERT audit_records` (`flush()`) -> `UPDATE audit_chain_head`. Any failure rolls back both tables cleanly.
+- **Idempotency Model:**
+  - Same `idempotency_key` + matching `canonical_payload_digest` returns the existing `DurableAuditRecord` (`deduplicated = True`) without advancing `head_sequence` or mutating `head_hash`.
+  - Same `idempotency_key` + mismatched `canonical_payload_digest` raises `AuditConflictError`.
+- **Data Minimization & Sanitization (`sentinelvoice.audit.sanitizer`):**
+  - `sanitize_structured_evidence` recursively masks secrets, PII/PCI fields, and raw transcript keys (`transcript`, `text`, `turns`, `api_key`, `password`, `token`, `pan`, `ssn`, etc.) across nested dicts, lists, and tuples with `[REDACTED]`, rejects naive datetimes, non-finite floats, unsupported types, and excessive nesting (`> 12`), enforces UTF-8/NFC safety on `actor_reference` / `reason_code`, and bounds serialized evidence at `16,384` bytes (`DEFAULT_MAX_EVIDENCE_BYTES`).
+- **Query & Verification Interface (`AuditTrailService`):**
+  - Supports querying by `conversation_id`, `correlation_id`, and full or checkpointed `verify_chain(from_sequence=...)`, detecting modified fields (`PAYLOAD_DIGEST_MISMATCH`), forged hashes (`RECORD_HASH_MISMATCH`), missing records (`SEQUENCE_GAP`), duplicates (`DUPLICATE_SEQUENCE`), and out-of-order entries (`SEQUENCE_OUT_OF_ORDER`) and returning sanitized `AuditChainVerificationReport` results without public DB exposure.
+- **Security Boundaries & Performance Tradeoffs:**
+  - *Privileged DBA limitation:* A privileged database administrator with write access to both `audit_records` and `audit_chain_head` could rewrite the entire chain from genesis or a compromised point. Future mitigation uses periodic external WORM/KMS-signed checkpoint anchoring (see [ADR 0003](adr/0003-audit-hash-chain.md)).
+  - *Throughput tradeoff:* Single global lock provides strict total order across all events for SentinelVoice's 100k/day envelope; 10x+ horizontal scaling requires per-partition/tenant sub-chains or asynchronous Merkle tree batching.
+
+### 4.7 Scaling to 100,000 Daily Calls (Design Envelope)
 - **Workload math (analytical target, not measured):**
   - 100,000 calls/day ≈ 1.16 calls/sec average.
   - Assuming an average call has 10–20 turns (if evaluated at call-end as 1 transcript payload, that is ~1.16 events/sec average; with a 10x–20x peak-hour burst factor, peak load is ~12–25 calls/sec).
   - If streaming turn-by-turn (say 20 events/call), average is ~23 events/sec and 10x peak is ~230 events/sec.
 - A single stateless FastAPI + Uvicorn worker process with asyncpg connection pooling (`pool_size=20`) and in-process deterministic evaluation is architected to absorb this envelope once Phase 1 persistence and workers are implemented and benchmarked via Locust.
 
-### 4.7 Components Needing Horizontal Scaling at 10x Workload (1,000,000 calls/day)
+### 4.8 Components Needing Horizontal Scaling at 10x Workload (1,000,000 calls/day)
 At 10x scale (~120–250 calls/sec peak or ~2,300 turn-events/sec peak):
 1. **Asynchronous Processing Workers:** Extract from in-process `asyncio.Queue` to horizontally scaled stateless worker pods backed by a durable broker or partitioned PostgreSQL `SKIP LOCKED` queue / Kafka / Redis Streams.
 2. **Semantic Safety Evaluator:** Offload to an isolated rate-limited worker pool with dedicated GPU/API concurrency quotas so LLM tail latency never stalls deterministic evaluation.
-3. **Persistence Layer:** Partition `audit_records` and `ingestion_events` by time (`created_at` monthly/daily range partitions), add read replicas for audit query/dashboard reads, and introduce PgBouncer connection pooling.
+3. **Persistence Layer:** Partition `audit_records` (e.g., per-day/per-tenant sub-chains or Merkle batching to relieve global `audit_chain_head` contention) and `ingestion_events` by time, add read replicas for audit query/dashboard reads, and introduce PgBouncer connection pooling.
 4. **API Gateway:** Run multiple stateless FastAPI replicas behind a load balancer.
 
-### 4.8 Intentionally Postponed Decisions (Deferred to Later Stages)
+### 4.9 Architectural Security Controls & Intentionally Deferred Items
 - **External message broker (Kafka / RabbitMQ):** Deferred until single-node AsyncIO + PostgreSQL outbox benchmarks demonstrate a concrete bottleneck.
-- **Concrete SQLAlchemy Alembic migrations & table DDL:** Deferred to Phase 1 when persistence models are finalized.
-- **Authentication / RBAC / mTLS implementation:** Modeled in the threat model and API gateway boundary; concrete JWT/API-key middleware is scheduled for Phase 1.
+- **Authentication, Ingress Trust Boundary & Exposure Policy:**
+  - `POST /v1/events` enforces service-to-service Bearer credential verification (`SENTINELVOICE_API_AUTH_ENABLED`, default `True`; `SENTINELVOICE_API_BEARER_TOKEN`, compared in constant time via `hmac.compare_digest`) prior to reading request bodies or emitting validation diagnostics. Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer`.
+  - In `production` and `staging` environments, `Settings` and `runtime.py` fail closed at startup if `api_auth_enabled` is `False` or `api_bearer_token` has fewer than 16 characters; local `development`/`test` may explicitly opt out (`SENTINELVOICE_API_AUTH_ENABLED=False`) without affecting production enforcement.
+  - `/healthz` and `/readyz` remain intentionally unauthenticated minimal liveness/readiness probes (no DSNs, credentials, or tenant data; `/readyz` reflects both PostgreSQL connectivity and background `OutboxWorker` health when enabled). Transport TLS termination, per-tenant mTLS/JWT federation, and perimeter rate limiting are assumed to sit at the upstream gateway / ingress proxy.
+- **Concrete SQLAlchemy Alembic migrations & table DDL:** Implemented across Alembic revisions `0001`–`0005`.
 - **React + TypeScript Audit Dashboard:** Scheduled for a dedicated later frontend phase.
 - **Live LLM provider SDK integration:** Deferred until deterministic policy + invariant engines are verified; Semantic Safety Evaluator starts behind an abstract `Protocol` with a deterministic/stubbed disabled implementation.

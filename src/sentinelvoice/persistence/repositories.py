@@ -1,6 +1,8 @@
 """PostgreSQL 16 repository implementations using SQLAlchemy 2 AsyncIO."""
 
 import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -10,7 +12,16 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from sentinelvoice.audit.hash_chain import GENESIS_HASH, compute_audit_record_hash
+from sentinelvoice.audit.models import (
+    AuditActorType,
+    AuditChainHeadState,
+    AuditEventCategory,
+    AuditWriteResult,
+    DurableAuditRecord,
+)
 from sentinelvoice.domain.errors import (
+    AuditConflictError,
     ConversationNotFoundError,
     DatabaseUnavailableError,
     IdempotencyConflictError,
@@ -35,6 +46,8 @@ from sentinelvoice.invariant_engine.models import (
 )
 from sentinelvoice.persistence.interfaces import OutboxClaimBatch
 from sentinelvoice.persistence.models import (
+    AuditChainHeadORM,
+    AuditRecordORM,
     ConversationORM,
     ConversationStateTransitionORM,
     IngestionEventORM,
@@ -43,6 +56,33 @@ from sentinelvoice.persistence.models import (
 )
 
 _LEASE_RECLAIM_LIMIT_ERROR = "LEASE_RECLAIM_LIMIT_EXCEEDED"
+
+
+@asynccontextmanager
+async def _transaction_scope(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_session: AsyncSession | None,
+) -> AsyncIterator[AsyncSession]:
+    """Use caller-owned session without managing TX lifecycle, or manage standalone TX."""
+    if caller_session is not None:
+        yield caller_session
+        return
+    async with session_factory() as own_session:
+        async with own_session.begin():
+            yield own_session
+
+
+@asynccontextmanager
+async def _read_session_scope(
+    session_factory: async_sessionmaker[AsyncSession],
+    caller_session: AsyncSession | None,
+) -> AsyncIterator[AsyncSession]:
+    """Use caller-owned session untouched, or open a short-lived read-only session."""
+    if caller_session is not None:
+        yield caller_session
+        return
+    async with session_factory() as own_session:
+        yield own_session
 
 
 def _require_utc(dt: datetime, *, field_name: str) -> datetime:
@@ -100,94 +140,95 @@ class PostgresIngestionRepository:
         *,
         event: NormalizedConversationEvent,
         outbox_id: UUID,
+        session: AsyncSession | None = None,
     ) -> IngestionReceipt:
         """Atomically persist ingestion_event + outbox_event with race-safe idempotency."""
         serialized_payload: dict[str, Any] = event.model_dump(mode="json")
 
         try:
-            async with self._session_factory() as session:
-                async with session.begin():
-                    stmt = (
-                        pg_insert(IngestionEventORM)
-                        .values(
-                            id=event.event_id,
-                            source_system=event.source_system,
-                            idempotency_key=event.idempotency_key,
-                            conversation_id=event.conversation_id,
-                            agent_id=event.agent_id,
-                            event_type=event.event_type.value,
-                            occurred_at=event.occurred_at_utc,
-                            received_at=event.received_at_utc,
-                            payload=serialized_payload,
-                            payload_digest=event.payload_digest,
-                            status=EventStatus.PENDING.value,
-                        )
-                        .on_conflict_do_nothing(index_elements=["source_system", "idempotency_key"])
-                        .returning(
-                            IngestionEventORM.id,
-                            IngestionEventORM.status,
-                            IngestionEventORM.received_at,
-                        )
+            async with _transaction_scope(self._session_factory, session) as active_session:
+                stmt = (
+                    pg_insert(IngestionEventORM)
+                    .values(
+                        id=event.event_id,
+                        source_system=event.source_system,
+                        idempotency_key=event.idempotency_key,
+                        conversation_id=event.conversation_id,
+                        agent_id=event.agent_id,
+                        event_type=event.event_type.value,
+                        occurred_at=event.occurred_at_utc,
+                        received_at=event.received_at_utc,
+                        payload=serialized_payload,
+                        payload_digest=event.payload_digest,
+                        status=EventStatus.PENDING.value,
                     )
-                    inserted = (await session.execute(stmt)).first()
-
-                    if inserted is not None:
-                        outbox_row = OutboxEventORM(
-                            id=outbox_id,
-                            ingestion_event_id=event.event_id,
-                            event_type=event.event_type.value,
-                            payload=serialized_payload,
-                            status=OutboxStatus.PENDING.value,
-                            attempt_count=0,
-                            reclaim_count=0,
-                            next_attempt_at=event.received_at_utc,
-                            locked_until=None,
-                            lease_token=None,
-                            last_error_code=None,
-                        )
-                        session.add(outbox_row)
-                        return IngestionReceipt(
-                            event_id=inserted.id,
-                            outbox_event_id=outbox_id,
-                            conversation_id=event.conversation_id,
-                            event_type=event.event_type,
-                            payload_digest=event.payload_digest,
-                            status=EventStatus(inserted.status),
-                            received_at=inserted.received_at,
-                            deduplicated=False,
-                        )
-
-                    # Conflict on (source_system, idempotency_key): fetch committed winner.
-                    existing_stmt = select(IngestionEventORM).where(
-                        IngestionEventORM.source_system == event.source_system,
-                        IngestionEventORM.idempotency_key == event.idempotency_key,
+                    .on_conflict_do_nothing(index_elements=["source_system", "idempotency_key"])
+                    .returning(
+                        IngestionEventORM.id,
+                        IngestionEventORM.status,
+                        IngestionEventORM.received_at,
                     )
-                    existing = (await session.execute(existing_stmt)).scalar_one_or_none()
-                    if existing is None:
-                        raise DatabaseUnavailableError(
-                            "Concurrent idempotency conflict could not be resolved."
-                        )
+                )
+                inserted = (await active_session.execute(stmt)).first()
 
-                    if not hmac.compare_digest(existing.payload_digest, event.payload_digest):
-                        raise IdempotencyConflictError()
-
-                    outbox_id_stmt = select(OutboxEventORM.id).where(
-                        OutboxEventORM.ingestion_event_id == existing.id
+                if inserted is not None:
+                    outbox_row = OutboxEventORM(
+                        id=outbox_id,
+                        ingestion_event_id=event.event_id,
+                        event_type=event.event_type.value,
+                        payload=serialized_payload,
+                        status=OutboxStatus.PENDING.value,
+                        attempt_count=0,
+                        reclaim_count=0,
+                        next_attempt_at=event.received_at_utc,
+                        locked_until=None,
+                        lease_token=None,
+                        last_error_code=None,
                     )
-                    existing_outbox_id = (
-                        await session.execute(outbox_id_stmt)
-                    ).scalar_one_or_none()
-
+                    active_session.add(outbox_row)
+                    await active_session.flush()
                     return IngestionReceipt(
-                        event_id=existing.id,
-                        outbox_event_id=existing_outbox_id,
-                        conversation_id=existing.conversation_id,
-                        event_type=EventType(existing.event_type),
-                        payload_digest=existing.payload_digest,
-                        status=EventStatus(existing.status),
-                        received_at=existing.received_at,
-                        deduplicated=True,
+                        event_id=inserted.id,
+                        outbox_event_id=outbox_id,
+                        conversation_id=event.conversation_id,
+                        event_type=event.event_type,
+                        payload_digest=event.payload_digest,
+                        status=EventStatus(inserted.status),
+                        received_at=inserted.received_at,
+                        deduplicated=False,
                     )
+
+                # Conflict on (source_system, idempotency_key): fetch committed winner.
+                existing_stmt = select(IngestionEventORM).where(
+                    IngestionEventORM.source_system == event.source_system,
+                    IngestionEventORM.idempotency_key == event.idempotency_key,
+                )
+                existing = (await active_session.execute(existing_stmt)).scalar_one_or_none()
+                if existing is None:
+                    raise DatabaseUnavailableError(
+                        "Concurrent idempotency conflict could not be resolved."
+                    )
+
+                if not hmac.compare_digest(existing.payload_digest, event.payload_digest):
+                    raise IdempotencyConflictError()
+
+                outbox_id_stmt = select(OutboxEventORM.id).where(
+                    OutboxEventORM.ingestion_event_id == existing.id
+                )
+                existing_outbox_id = (
+                    await active_session.execute(outbox_id_stmt)
+                ).scalar_one_or_none()
+
+                return IngestionReceipt(
+                    event_id=existing.id,
+                    outbox_event_id=existing_outbox_id,
+                    conversation_id=existing.conversation_id,
+                    event_type=EventType(existing.event_type),
+                    payload_digest=existing.payload_digest,
+                    status=EventStatus(existing.status),
+                    received_at=existing.received_at,
+                    deduplicated=True,
+                )
         except IdempotencyConflictError:
             raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -501,28 +542,28 @@ class PostgresProcessingReceiptRepository:
         outbox_event_id: UUID,
         handler_name: str,
         processed_at: datetime,
+        session: AsyncSession | None = None,
     ) -> bool:
         """Insert a durable receipt once per ingestion_event_id; return False on replay."""
         utc_processed = _require_utc(processed_at, field_name="processed_at")
         clean_handler = handler_name.strip()[:128] or "default_handler"
 
         try:
-            async with self._session_factory() as session:
-                async with session.begin():
-                    stmt = (
-                        pg_insert(OutboxProcessingReceiptORM)
-                        .values(
-                            id=uuid4(),
-                            ingestion_event_id=ingestion_event_id,
-                            outbox_event_id=outbox_event_id,
-                            handler_name=clean_handler,
-                            processed_at=utc_processed,
-                        )
-                        .on_conflict_do_nothing(index_elements=["ingestion_event_id"])
-                        .returning(OutboxProcessingReceiptORM.id)
+            async with _transaction_scope(self._session_factory, session) as active_session:
+                stmt = (
+                    pg_insert(OutboxProcessingReceiptORM)
+                    .values(
+                        id=uuid4(),
+                        ingestion_event_id=ingestion_event_id,
+                        outbox_event_id=outbox_event_id,
+                        handler_name=clean_handler,
+                        processed_at=utc_processed,
                     )
-                    inserted = (await session.execute(stmt)).scalar_one_or_none()
-                    return inserted is not None
+                    .on_conflict_do_nothing(index_elements=["ingestion_event_id"])
+                    .returning(OutboxProcessingReceiptORM.id)
+                )
+                inserted = (await active_session.execute(stmt)).scalar_one_or_none()
+                return inserted is not None
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc
 
@@ -568,30 +609,38 @@ class PostgresConversationRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def get_aggregate(self, conversation_id: str) -> ConversationAggregate | None:
+    async def get_aggregate(
+        self,
+        conversation_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> ConversationAggregate | None:
         """Fetch current ConversationAggregate or None if absent."""
         try:
-            async with self._session_factory() as session:
+            async with _read_session_scope(self._session_factory, session) as active_session:
                 stmt = select(ConversationORM).where(
                     ConversationORM.conversation_id == conversation_id
                 )
-                row = (await session.execute(stmt)).scalar_one_or_none()
+                row = (await active_session.execute(stmt)).scalar_one_or_none()
                 return _conv_orm_to_aggregate(row) if row is not None else None
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc
 
     async def get_transition_history(
-        self, conversation_id: str
+        self,
+        conversation_id: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> tuple[ConversationTransitionAuditRecord, ...]:
         """Return immutable transition audit records ordered by state_version ascending."""
         try:
-            async with self._session_factory() as session:
+            async with _read_session_scope(self._session_factory, session) as active_session:
                 stmt = (
                     select(ConversationStateTransitionORM)
                     .where(ConversationStateTransitionORM.conversation_id == conversation_id)
                     .order_by(ConversationStateTransitionORM.state_version.asc())
                 )
-                rows = (await session.execute(stmt)).scalars().all()
+                rows = (await active_session.execute(stmt)).scalars().all()
                 return tuple(_transition_orm_to_record(row) for row in rows)
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc
@@ -642,74 +691,74 @@ class PostgresConversationRepository:
         disclosure_provided: bool = False,
         explicit_confirmation: bool = False,
         escalation_requested: bool = False,
+        session: AsyncSession | None = None,
     ) -> ConversationTransitionOutcome:
         """Atomically insert CREATED aggregate and initial transition audit row."""
         utc_occurred = _require_utc(occurred_at_utc, field_name="occurred_at_utc")
         clean_reason = _sanitize_error_code(transition_reason_code)
 
         try:
-            async with self._session_factory() as session:
-                async with session.begin():
-                    replay = await self._get_idempotent_replay(
-                        session=session,
-                        conversation_id=conversation_id,
-                        triggering_event_id=triggering_event_id,
-                    )
-                    if replay is not None:
-                        return replay
+            async with _transaction_scope(self._session_factory, session) as active_session:
+                replay = await self._get_idempotent_replay(
+                    session=active_session,
+                    conversation_id=conversation_id,
+                    triggering_event_id=triggering_event_id,
+                )
+                if replay is not None:
+                    return replay
 
-                    insert_stmt = (
-                        pg_insert(ConversationORM)
-                        .values(
-                            conversation_id=conversation_id,
-                            agent_id=agent_id,
-                            current_state=ConversationState.CREATED.value,
-                            state_version=1,
-                            last_processed_turn_index=None,
-                            caller_verified=caller_verified,
-                            disclosure_provided=disclosure_provided,
-                            explicit_confirmation=explicit_confirmation,
-                            escalation_requested=escalation_requested,
-                        )
-                        .on_conflict_do_nothing(index_elements=["conversation_id"])
-                        .returning(ConversationORM)
-                    )
-                    inserted_conv = (await session.execute(insert_stmt)).scalar_one_or_none()
-                    if inserted_conv is None:
-                        # Re-check replay in case a concurrent worker committed triggering_event_id
-                        concurrent_replay = await self._get_idempotent_replay(
-                            session=session,
-                            conversation_id=conversation_id,
-                            triggering_event_id=triggering_event_id,
-                        )
-                        if concurrent_replay is not None:
-                            return concurrent_replay
-                        raise StateVersionConflictError(
-                            f"Conversation '{conversation_id}' already exists."
-                        )
-
-                    tx_row = ConversationStateTransitionORM(
-                        id=uuid4(),
+                insert_stmt = (
+                    pg_insert(ConversationORM)
+                    .values(
                         conversation_id=conversation_id,
-                        previous_state=None,
-                        new_state=ConversationState.CREATED.value,
-                        transition_reason_code=clean_reason,
-                        triggering_event_id=triggering_event_id,
+                        agent_id=agent_id,
+                        current_state=ConversationState.CREATED.value,
                         state_version=1,
-                        turn_index_snapshot=None,
-                        occurred_at=utc_occurred,
+                        last_processed_turn_index=None,
+                        caller_verified=caller_verified,
+                        disclosure_provided=disclosure_provided,
+                        explicit_confirmation=explicit_confirmation,
+                        escalation_requested=escalation_requested,
                     )
-                    session.add(tx_row)
-                    await session.flush()
-                    await session.refresh(tx_row)
+                    .on_conflict_do_nothing(index_elements=["conversation_id"])
+                    .returning(ConversationORM)
+                )
+                inserted_conv = (await active_session.execute(insert_stmt)).scalar_one_or_none()
+                if inserted_conv is None:
+                    # Re-check replay in case a concurrent worker committed triggering_event_id
+                    concurrent_replay = await self._get_idempotent_replay(
+                        session=active_session,
+                        conversation_id=conversation_id,
+                        triggering_event_id=triggering_event_id,
+                    )
+                    if concurrent_replay is not None:
+                        return concurrent_replay
+                    raise StateVersionConflictError(
+                        f"Conversation '{conversation_id}' already exists."
+                    )
 
-                    return ConversationTransitionOutcome(
-                        aggregate=_conv_orm_to_aggregate(inserted_conv),
-                        audit_record=_transition_orm_to_record(tx_row),
-                        invariant_results=(),
-                        policy_decision=None,
-                        deduplicated=False,
-                    )
+                tx_row = ConversationStateTransitionORM(
+                    id=uuid4(),
+                    conversation_id=conversation_id,
+                    previous_state=None,
+                    new_state=ConversationState.CREATED.value,
+                    transition_reason_code=clean_reason,
+                    triggering_event_id=triggering_event_id,
+                    state_version=1,
+                    turn_index_snapshot=None,
+                    occurred_at=utc_occurred,
+                )
+                active_session.add(tx_row)
+                await active_session.flush()
+                await active_session.refresh(tx_row)
+
+                return ConversationTransitionOutcome(
+                    aggregate=_conv_orm_to_aggregate(inserted_conv),
+                    audit_record=_transition_orm_to_record(tx_row),
+                    invariant_results=(),
+                    policy_decision=None,
+                    deduplicated=False,
+                )
         except (IdempotencyConflictError, StateVersionConflictError):
             raise
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
@@ -729,91 +778,366 @@ class PostgresConversationRepository:
         triggering_event_id: UUID,
         transition_reason_code: str,
         occurred_at_utc: datetime,
+        session: AsyncSession | None = None,
     ) -> ConversationTransitionOutcome:
         """Atomically advance conversation state with state_version CAS and audit history."""
         utc_occurred = _require_utc(occurred_at_utc, field_name="occurred_at_utc")
         clean_reason = _sanitize_error_code(transition_reason_code)
 
         try:
-            async with self._session_factory() as session:
-                async with session.begin():
-                    replay = await self._get_idempotent_replay(
-                        session=session,
+            async with _transaction_scope(self._session_factory, session) as active_session:
+                replay = await self._get_idempotent_replay(
+                    session=active_session,
+                    conversation_id=conversation_id,
+                    triggering_event_id=triggering_event_id,
+                )
+                if replay is not None:
+                    return replay
+
+                existing_row = (
+                    await active_session.execute(
+                        select(ConversationORM).where(
+                            ConversationORM.conversation_id == conversation_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_row is None:
+                    raise ConversationNotFoundError(conversation_id)
+
+                previous_state = existing_row.current_state
+
+                cas_stmt = (
+                    update(ConversationORM)
+                    .where(
+                        ConversationORM.conversation_id == conversation_id,
+                        ConversationORM.state_version == expected_state_version,
+                    )
+                    .values(
+                        current_state=new_state.value,
+                        state_version=expected_state_version + 1,
+                        last_processed_turn_index=last_processed_turn_index,
+                        caller_verified=caller_verified,
+                        disclosure_provided=disclosure_provided,
+                        explicit_confirmation=explicit_confirmation,
+                        escalation_requested=escalation_requested,
+                        updated_at=func.now(),
+                    )
+                    .returning(ConversationORM)
+                )
+                updated_conv = (await active_session.execute(cas_stmt)).scalar_one_or_none()
+                if updated_conv is None:
+                    # If a concurrent worker committed the exact same event, treat as replay.
+                    concurrent_replay = await self._get_idempotent_replay(
+                        session=active_session,
                         conversation_id=conversation_id,
                         triggering_event_id=triggering_event_id,
                     )
-                    if replay is not None:
-                        return replay
+                    if concurrent_replay is not None:
+                        return concurrent_replay
+                    raise StateVersionConflictError()
 
-                    existing_row = (
-                        await session.execute(
-                            select(ConversationORM).where(
-                                ConversationORM.conversation_id == conversation_id
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    if existing_row is None:
-                        raise ConversationNotFoundError(conversation_id)
+                tx_row = ConversationStateTransitionORM(
+                    id=uuid4(),
+                    conversation_id=conversation_id,
+                    previous_state=previous_state,
+                    new_state=new_state.value,
+                    transition_reason_code=clean_reason,
+                    triggering_event_id=triggering_event_id,
+                    state_version=updated_conv.state_version,
+                    turn_index_snapshot=last_processed_turn_index,
+                    occurred_at=utc_occurred,
+                )
+                active_session.add(tx_row)
+                await active_session.flush()
+                await active_session.refresh(tx_row)
 
-                    previous_state = existing_row.current_state
-
-                    cas_stmt = (
-                        update(ConversationORM)
-                        .where(
-                            ConversationORM.conversation_id == conversation_id,
-                            ConversationORM.state_version == expected_state_version,
-                        )
-                        .values(
-                            current_state=new_state.value,
-                            state_version=expected_state_version + 1,
-                            last_processed_turn_index=last_processed_turn_index,
-                            caller_verified=caller_verified,
-                            disclosure_provided=disclosure_provided,
-                            explicit_confirmation=explicit_confirmation,
-                            escalation_requested=escalation_requested,
-                            updated_at=func.now(),
-                        )
-                        .returning(ConversationORM)
-                    )
-                    updated_conv = (await session.execute(cas_stmt)).scalar_one_or_none()
-                    if updated_conv is None:
-                        # If a concurrent worker committed the exact same event, treat as replay.
-                        concurrent_replay = await self._get_idempotent_replay(
-                            session=session,
-                            conversation_id=conversation_id,
-                            triggering_event_id=triggering_event_id,
-                        )
-                        if concurrent_replay is not None:
-                            return concurrent_replay
-                        raise StateVersionConflictError()
-
-                    tx_row = ConversationStateTransitionORM(
-                        id=uuid4(),
-                        conversation_id=conversation_id,
-                        previous_state=previous_state,
-                        new_state=new_state.value,
-                        transition_reason_code=clean_reason,
-                        triggering_event_id=triggering_event_id,
-                        state_version=updated_conv.state_version,
-                        turn_index_snapshot=last_processed_turn_index,
-                        occurred_at=utc_occurred,
-                    )
-                    session.add(tx_row)
-                    await session.flush()
-                    await session.refresh(tx_row)
-
-                    return ConversationTransitionOutcome(
-                        aggregate=_conv_orm_to_aggregate(updated_conv),
-                        audit_record=_transition_orm_to_record(tx_row),
-                        invariant_results=(),
-                        policy_decision=None,
-                        deduplicated=False,
-                    )
+                return ConversationTransitionOutcome(
+                    aggregate=_conv_orm_to_aggregate(updated_conv),
+                    audit_record=_transition_orm_to_record(tx_row),
+                    invariant_results=(),
+                    policy_decision=None,
+                    deduplicated=False,
+                )
         except (
             ConversationNotFoundError,
             IdempotencyConflictError,
             StateVersionConflictError,
         ):
             raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+
+_GLOBAL_AUDIT_CHAIN_ID = "global"
+
+
+def _audit_orm_to_record(row: AuditRecordORM) -> DurableAuditRecord:
+    """Convert AuditRecordORM into immutable DurableAuditRecord domain model."""
+    return DurableAuditRecord(
+        audit_id=row.audit_id,
+        chain_sequence=row.chain_sequence,
+        event_id=row.event_id,
+        conversation_id=row.conversation_id,
+        ingestion_event_id=row.ingestion_event_id,
+        outbox_event_id=row.outbox_event_id,
+        event_type=AuditEventCategory(row.event_type),
+        actor_type=AuditActorType(row.actor_type),
+        actor_reference=row.actor_reference,
+        action_category=row.action_category,
+        decision_outcome=row.decision_outcome,
+        policy_version=row.policy_version,
+        policy_set_digest=row.policy_set_digest,
+        reason_code=row.reason_code,
+        structured_evidence=dict(row.structured_evidence),
+        occurred_at=row.occurred_at.astimezone(UTC),
+        recorded_at=row.recorded_at.astimezone(UTC),
+        correlation_id=row.correlation_id,
+        idempotency_key=row.idempotency_key,
+        canonical_payload_digest=row.canonical_payload_digest,
+        previous_hash=row.previous_hash,
+        record_hash=row.record_hash,
+    )
+
+
+class PostgresAuditRepository:
+    """Append-only PostgreSQL audit ledger serialized via row-locked chain head."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    @staticmethod
+    def _resolve_existing_duplicate(
+        row: AuditRecordORM,
+        *,
+        expected_digest: str,
+    ) -> AuditWriteResult:
+        if not hmac.compare_digest(row.canonical_payload_digest, expected_digest):
+            raise AuditConflictError()
+        return AuditWriteResult(
+            record=_audit_orm_to_record(row),
+            deduplicated=True,
+        )
+
+    async def _find_by_idempotency_key(
+        self,
+        *,
+        session: AsyncSession,
+        idempotency_key: str,
+    ) -> AuditRecordORM | None:
+        stmt = select(AuditRecordORM).where(AuditRecordORM.idempotency_key == idempotency_key)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    async def append_audit_record(
+        self,
+        *,
+        audit_id: UUID,
+        event_id: UUID,
+        conversation_id: str | None,
+        ingestion_event_id: UUID | None,
+        outbox_event_id: UUID | None,
+        event_type: AuditEventCategory,
+        actor_type: AuditActorType,
+        actor_reference: str,
+        action_category: str | None,
+        decision_outcome: str | None,
+        policy_version: str | None,
+        policy_set_digest: str | None,
+        reason_code: str,
+        structured_evidence: dict[str, Any],
+        occurred_at: datetime,
+        recorded_at: datetime,
+        correlation_id: str,
+        idempotency_key: str,
+        canonical_payload_digest: str,
+        session: AsyncSession | None = None,
+    ) -> AuditWriteResult:
+        """Atomically serialize chain-head lock, append audit row, and update head."""
+        utc_occurred = _require_utc(occurred_at, field_name="occurred_at")
+        utc_recorded = _require_utc(recorded_at, field_name="recorded_at")
+
+        try:
+            async with _transaction_scope(self._session_factory, session) as active_session:
+                # Fast-path idempotency check before taking write lock.
+                existing = await self._find_by_idempotency_key(
+                    session=active_session,
+                    idempotency_key=idempotency_key,
+                )
+                if existing is not None:
+                    return self._resolve_existing_duplicate(
+                        existing,
+                        expected_digest=canonical_payload_digest,
+                    )
+
+                # Serialize concurrent chain writers via row lock on global chain head.
+                head_stmt = (
+                    select(AuditChainHeadORM)
+                    .where(AuditChainHeadORM.chain_id == _GLOBAL_AUDIT_CHAIN_ID)
+                    .with_for_update()
+                )
+                head_row = (await active_session.execute(head_stmt)).scalar_one_or_none()
+                if head_row is None:
+                    await active_session.execute(
+                        pg_insert(AuditChainHeadORM)
+                        .values(
+                            chain_id=_GLOBAL_AUDIT_CHAIN_ID,
+                            head_sequence=0,
+                            head_hash=GENESIS_HASH,
+                        )
+                        .on_conflict_do_nothing(index_elements=["chain_id"])
+                    )
+                    head_row = (await active_session.execute(head_stmt)).scalar_one()
+
+                # Re-check after lock acquisition so concurrent duplicates never advance head.
+                locked_existing = await self._find_by_idempotency_key(
+                    session=active_session,
+                    idempotency_key=idempotency_key,
+                )
+                if locked_existing is not None:
+                    return self._resolve_existing_duplicate(
+                        locked_existing,
+                        expected_digest=canonical_payload_digest,
+                    )
+
+                next_seq = head_row.head_sequence + 1
+                previous_hash = head_row.head_hash
+                record_hash = compute_audit_record_hash(
+                    audit_id=audit_id,
+                    chain_sequence=next_seq,
+                    recorded_at=utc_recorded,
+                    canonical_payload_digest=canonical_payload_digest,
+                    previous_hash=previous_hash,
+                )
+
+                new_row = AuditRecordORM(
+                    audit_id=audit_id,
+                    chain_sequence=next_seq,
+                    event_id=event_id,
+                    conversation_id=conversation_id,
+                    ingestion_event_id=ingestion_event_id,
+                    outbox_event_id=outbox_event_id,
+                    event_type=event_type.value,
+                    actor_type=actor_type.value,
+                    actor_reference=actor_reference,
+                    action_category=action_category,
+                    decision_outcome=decision_outcome,
+                    policy_version=policy_version,
+                    policy_set_digest=policy_set_digest,
+                    reason_code=reason_code,
+                    structured_evidence=dict(structured_evidence),
+                    occurred_at=utc_occurred,
+                    recorded_at=utc_recorded,
+                    correlation_id=correlation_id,
+                    idempotency_key=idempotency_key,
+                    canonical_payload_digest=canonical_payload_digest,
+                    previous_hash=previous_hash,
+                    record_hash=record_hash,
+                )
+                active_session.add(new_row)
+                await active_session.flush()
+
+                await active_session.execute(
+                    update(AuditChainHeadORM)
+                    .where(AuditChainHeadORM.chain_id == _GLOBAL_AUDIT_CHAIN_ID)
+                    .values(
+                        head_sequence=next_seq,
+                        head_hash=record_hash,
+                        updated_at=func.now(),
+                    )
+                )
+
+                return AuditWriteResult(
+                    record=_audit_orm_to_record(new_row),
+                    deduplicated=False,
+                )
+        except AuditConflictError:
+            raise
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def get_by_idempotency_key(self, idempotency_key: str) -> DurableAuditRecord | None:
+        """Retrieve a persisted audit record by its idempotency key."""
+        try:
+            async with self._session_factory() as session:
+                row = await self._find_by_idempotency_key(
+                    session=session,
+                    idempotency_key=idempotency_key,
+                )
+                return _audit_orm_to_record(row) if row is not None else None
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def list_by_conversation_id(self, conversation_id: str) -> tuple[DurableAuditRecord, ...]:
+        """Return ordered durable audit records for a conversation."""
+        try:
+            async with self._session_factory() as session:
+                stmt = (
+                    select(AuditRecordORM)
+                    .where(AuditRecordORM.conversation_id == conversation_id)
+                    .order_by(AuditRecordORM.chain_sequence.asc())
+                )
+                rows = (await session.execute(stmt)).scalars().all()
+                return tuple(_audit_orm_to_record(row) for row in rows)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def list_by_correlation_id(self, correlation_id: str) -> tuple[DurableAuditRecord, ...]:
+        """Return ordered durable audit records for a correlation identifier."""
+        try:
+            async with self._session_factory() as session:
+                stmt = (
+                    select(AuditRecordORM)
+                    .where(AuditRecordORM.correlation_id == correlation_id)
+                    .order_by(AuditRecordORM.chain_sequence.asc())
+                )
+                rows = (await session.execute(stmt)).scalars().all()
+                return tuple(_audit_orm_to_record(row) for row in rows)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def list_chain_records(
+        self,
+        *,
+        from_sequence: int | None = None,
+        limit: int | None = None,
+    ) -> tuple[DurableAuditRecord, ...]:
+        """Return hash-chained audit records ordered ascending by chain_sequence."""
+        try:
+            async with self._session_factory() as session:
+                stmt = select(AuditRecordORM).order_by(AuditRecordORM.chain_sequence.asc())
+                if from_sequence is not None:
+                    stmt = stmt.where(AuditRecordORM.chain_sequence >= from_sequence)
+                if limit is not None:
+                    stmt = stmt.limit(limit)
+                rows = (await session.execute(stmt)).scalars().all()
+                return tuple(_audit_orm_to_record(row) for row in rows)
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def get_record_hash_by_sequence(self, chain_sequence: int) -> str | None:
+        """Return record_hash for a given chain_sequence, or None if not present."""
+        try:
+            async with self._session_factory() as session:
+                stmt = select(AuditRecordORM.record_hash).where(
+                    AuditRecordORM.chain_sequence == chain_sequence
+                )
+                return (await session.execute(stmt)).scalar_one_or_none()
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise DatabaseUnavailableError() from exc
+
+    async def get_chain_head(self) -> AuditChainHeadState | None:
+        """Return persisted global audit_chain_head state, or None if missing."""
+        try:
+            async with self._session_factory() as session:
+                stmt = select(AuditChainHeadORM).where(
+                    AuditChainHeadORM.chain_id == _GLOBAL_AUDIT_CHAIN_ID
+                )
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                if row is None:
+                    return None
+                return AuditChainHeadState(
+                    chain_id=row.chain_id,
+                    head_sequence=row.head_sequence,
+                    head_hash=row.head_hash,
+                )
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise DatabaseUnavailableError() from exc

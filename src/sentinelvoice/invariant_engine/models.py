@@ -44,21 +44,23 @@ class TrustedStateSignals(BaseModel):
     caller_verified: bool | None = None
     disclosure_provided: bool | None = None
     explicit_confirmation: bool | None = None
+    confirmed_action_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirmed_turn_index: int | None = Field(default=None, ge=0)
     escalation_requested: bool | None = None
     authorized_by: str | None = Field(default=None, min_length=1, max_length=128)
     authorized_resume_from_handoff: bool = False
 
-    @field_validator("authorized_by")
+    @field_validator("authorized_by", "confirmed_action_id")
     @classmethod
-    def require_non_blank_authorizer(cls, value: str | None) -> str | None:
-        """Reject whitespace-only operator/authorizer identifiers."""
+    def require_non_blank_strings(cls, value: str | None) -> str | None:
+        """Reject whitespace-only operator/authorizer or action identifiers."""
         if value is not None and not value.strip():
-            raise ValueError("authorized_by cannot be blank.")
+            raise ValueError("Identifier cannot be blank.")
         return value.strip() if value is not None else None
 
     @model_validator(mode="after")
-    def validate_authorized_resume(self) -> "TrustedStateSignals":
-        """Require explicit authorized_by identity when resuming from HANDED_OFF."""
+    def validate_signals_consistency(self) -> "TrustedStateSignals":
+        """Enforce authorized resume constraints and explicit confirmation scoping."""
         if self.authorized_resume_from_handoff:
             if (
                 self.signal_source != TrustedSignalSource.AUTHORIZED_OPERATOR
@@ -68,6 +70,17 @@ class TrustedStateSignals(BaseModel):
                     "authorized_resume_from_handoff requires signal_source='authorized_operator' "
                     "and a non-empty authorized_by identifier."
                 )
+            if self.escalation_requested is True:
+                raise ValueError(
+                    "authorized_resume_from_handoff cannot simultaneously set "
+                    "escalation_requested=True."
+                )
+        if (
+            self.confirmed_action_id is not None or self.confirmed_turn_index is not None
+        ) and self.explicit_confirmation is not True:
+            raise ValueError(
+                "confirmed_action_id and confirmed_turn_index require explicit_confirmation=True."
+            )
         return self
 
 

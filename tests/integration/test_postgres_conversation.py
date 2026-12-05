@@ -135,10 +135,18 @@ async def test_conversation_lifecycle_audit_history_and_idempotency(
     pg_conv_engine: AsyncEngine,
 ) -> None:
     """Verify full lifecycle transitions, atomic audit trail, and idempotent event replay."""
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.persistence import PostgresAuditRepository, PostgresUnitOfWork
+
     session_factory = build_session_factory(pg_conv_engine)
     repo = PostgresConversationRepository(session_factory)
     evaluator = DeterministicSafetyPolicyEvaluator(build_default_policy_registry("v1.0.0"))
-    service = ConversationStateService(repository=repo, policy_evaluator=evaluator)
+    service = ConversationStateService(
+        repository=repo,
+        policy_evaluator=evaluator,
+        audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+        unit_of_work=PostgresUnitOfWork(session_factory),
+    )
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
 
     create_id = uuid4()
@@ -261,6 +269,9 @@ async def test_postgres_rollback_out_of_order_and_unique_constraints(
     pg_conv_engine: AsyncEngine,
 ) -> None:
     """Failed transitions roll back atomically and PostgreSQL constraints reject corruption."""
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.persistence import PostgresAuditRepository, PostgresUnitOfWork
+
     session_factory = build_session_factory(pg_conv_engine)
     repo = PostgresConversationRepository(session_factory)
     service = ConversationStateService(
@@ -268,6 +279,8 @@ async def test_postgres_rollback_out_of_order_and_unique_constraints(
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+        unit_of_work=PostgresUnitOfWork(session_factory),
     )
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
 

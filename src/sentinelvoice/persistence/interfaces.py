@@ -1,12 +1,24 @@
 """Contracts for Module 10: Persistence Layer."""
 
+from __future__ import annotations
+
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+from sentinelvoice.audit.models import (
+    AuditActorType,
+    AuditChainHeadState,
+    AuditEventCategory,
+    AuditWriteResult,
+    DurableAuditRecord,
+)
 from sentinelvoice.domain.models import (
-    AuditRecord,
     IngestionReceipt,
     NormalizedConversationEvent,
     OutboxRecord,
@@ -29,6 +41,14 @@ class OutboxClaimBatch:
     dead_lettered_count: int
 
 
+class UnitOfWorkProtocol(Protocol):
+    """Outer transaction boundary managing an atomic caller-owned session."""
+
+    def transaction(self) -> AbstractAsyncContextManager[AsyncSession]:
+        """Yield a single active transaction session; commit on exit or roll back on error."""
+        ...
+
+
 class IngestionRepositoryProtocol(Protocol):
     """Durable write-ahead storage for ingested events and outbox atomicity."""
 
@@ -37,6 +57,7 @@ class IngestionRepositoryProtocol(Protocol):
         *,
         event: NormalizedConversationEvent,
         outbox_id: UUID,
+        session: AsyncSession | None = None,
     ) -> IngestionReceipt:
         """Atomically insert ingestion_event + outbox_event or resolve idempotency conflict."""
         ...
@@ -122,32 +143,89 @@ class ProcessingReceiptRepositoryProtocol(Protocol):
         outbox_event_id: UUID,
         handler_name: str,
         processed_at: datetime,
+        session: AsyncSession | None = None,
     ) -> bool:
         """Record receipt atomically; return True if newly recorded, False on duplicate delivery."""
         ...
 
 
 class AuditRepositoryProtocol(Protocol):
-    """Append-only persistence contract for evidence-backed audit records."""
+    """Append-only PostgreSQL persistence contract for hash-chained audit records."""
 
-    async def save_audit_atomic(self, record: AuditRecord) -> None:
-        """Persist AuditRecord and mark corresponding ingestion event COMPLETED."""
+    async def append_audit_record(
+        self,
+        *,
+        audit_id: UUID,
+        event_id: UUID,
+        conversation_id: str | None,
+        ingestion_event_id: UUID | None,
+        outbox_event_id: UUID | None,
+        event_type: AuditEventCategory,
+        actor_type: AuditActorType,
+        actor_reference: str,
+        action_category: str | None,
+        decision_outcome: str | None,
+        policy_version: str | None,
+        policy_set_digest: str | None,
+        reason_code: str,
+        structured_evidence: dict[str, Any],
+        occurred_at: datetime,
+        recorded_at: datetime,
+        correlation_id: str,
+        idempotency_key: str,
+        canonical_payload_digest: str,
+        session: AsyncSession | None = None,
+    ) -> AuditWriteResult:
+        """Atomically append hash-chained audit record or resolve idempotency replay/conflict."""
         ...
 
-    async def get_by_event_id(self, event_id: UUID) -> AuditRecord | None:
-        """Retrieve an audit record by its ingestion event ID."""
+    async def get_by_idempotency_key(self, idempotency_key: str) -> DurableAuditRecord | None:
+        """Retrieve a persisted audit record by its idempotency key."""
+        ...
+
+    async def list_by_conversation_id(self, conversation_id: str) -> tuple[DurableAuditRecord, ...]:
+        """Return ordered durable audit records for a conversation."""
+        ...
+
+    async def list_by_correlation_id(self, correlation_id: str) -> tuple[DurableAuditRecord, ...]:
+        """Return ordered durable audit records for a correlation identifier."""
+        ...
+
+    async def list_chain_records(
+        self,
+        *,
+        from_sequence: int | None = None,
+        limit: int | None = None,
+    ) -> tuple[DurableAuditRecord, ...]:
+        """Return hash-chained audit records in ascending chain_sequence order."""
+        ...
+
+    async def get_record_hash_by_sequence(self, chain_sequence: int) -> str | None:
+        """Return record_hash for a given chain_sequence, or None if not present."""
+        ...
+
+    async def get_chain_head(self) -> AuditChainHeadState | None:
+        """Return persisted global audit_chain_head state, or None if missing."""
         ...
 
 
 class ConversationRepositoryProtocol(Protocol):
     """Authoritative PostgreSQL persistence contract for conversation aggregates."""
 
-    async def get_aggregate(self, conversation_id: str) -> ConversationAggregate | None:
+    async def get_aggregate(
+        self,
+        conversation_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> ConversationAggregate | None:
         """Fetch current ConversationAggregate or None if it does not exist."""
         ...
 
     async def get_transition_history(
-        self, conversation_id: str
+        self,
+        conversation_id: str,
+        *,
+        session: AsyncSession | None = None,
     ) -> tuple[ConversationTransitionAuditRecord, ...]:
         """Return ordered immutable state-transition audit records for conversation_id."""
         ...
@@ -164,6 +242,7 @@ class ConversationRepositoryProtocol(Protocol):
         disclosure_provided: bool = False,
         explicit_confirmation: bool = False,
         escalation_requested: bool = False,
+        session: AsyncSession | None = None,
     ) -> ConversationTransitionOutcome:
         """Atomically create a CREATED aggregate and initial transition audit record."""
         ...
@@ -182,6 +261,7 @@ class ConversationRepositoryProtocol(Protocol):
         triggering_event_id: UUID,
         transition_reason_code: str,
         occurred_at_utc: datetime,
+        session: AsyncSession | None = None,
     ) -> ConversationTransitionOutcome:
         """Atomically advance conversation state with state_version CAS and audit history."""
         ...

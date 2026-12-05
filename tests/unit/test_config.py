@@ -98,3 +98,68 @@ def test_redact_sensitive_fields_recurses_lists_and_tuples() -> None:
         {"password": "[REDACTED]", "safe": "plain-string"},
         [{"secret": "[REDACTED]", "raw_bytes": b"abc"}],
     )
+
+
+@pytest.mark.unit
+def test_settings_enforces_outbox_shutdown_timeout_bounds() -> None:
+    """Outbox shutdown timeout enforces > 0.0 and <= 120.0 bounds."""
+    assert (
+        Settings(
+            _env_file=None, outbox_shutdown_timeout_seconds=120.0
+        ).outbox_shutdown_timeout_seconds
+        == 120.0
+    )
+    assert (
+        Settings(
+            _env_file=None, outbox_shutdown_timeout_seconds=0.1
+        ).outbox_shutdown_timeout_seconds
+        == 0.1
+    )
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, outbox_shutdown_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, outbox_shutdown_timeout_seconds=-1.0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, outbox_shutdown_timeout_seconds=120.1)
+
+
+@pytest.mark.unit
+def test_settings_enforces_audit_max_evidence_bytes_bounds() -> None:
+    """Audit evidence size limit enforces >= 64 and <= 1_048_576 bounds."""
+    assert Settings(_env_file=None, audit_max_evidence_bytes=64).audit_max_evidence_bytes == 64
+    assert (
+        Settings(_env_file=None, audit_max_evidence_bytes=1_048_576).audit_max_evidence_bytes
+        == 1_048_576
+    )
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, audit_max_evidence_bytes=63)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, audit_max_evidence_bytes=1_048_577)
+
+
+@pytest.mark.unit
+def test_redact_sensitive_fields_masks_compound_and_pii_keys() -> None:
+    """Compound key suffixes/prefixes and structured PII/PCI keys are consistently masked."""
+    raw = {
+        "db_password": "pg-secret-value",
+        "auth_token": "bearer-xyz",
+        "raw_transcript": "caller stated DOB",
+        "utterance_summary": "summary of speech",
+        "cvv": "123",
+        "ssn": "000-00-0000",
+        "nested": {
+            "client_secret": "s-1",
+            "correlation_id": "corr-99",
+        },
+    }
+    sanitized = redact_sensitive_fields(raw)
+    assert sanitized["db_password"] == "[REDACTED]"
+    assert sanitized["auth_token"] == "[REDACTED]"
+    assert sanitized["raw_transcript"] == "[REDACTED]"
+    assert sanitized["utterance_summary"] == "[REDACTED]"
+    assert sanitized["cvv"] == "[REDACTED]"
+    assert sanitized["ssn"] == "[REDACTED]"
+    assert sanitized["nested"]["client_secret"] == "[REDACTED]"
+    assert sanitized["nested"]["correlation_id"] == "corr-99"

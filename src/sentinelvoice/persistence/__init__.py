@@ -8,8 +8,11 @@ from sentinelvoice.persistence.interfaces import (
     OutboxClaimBatch,
     OutboxRepositoryProtocol,
     ProcessingReceiptRepositoryProtocol,
+    UnitOfWorkProtocol,
 )
 from sentinelvoice.persistence.models import (
+    AuditChainHeadORM,
+    AuditRecordORM,
     Base,
     ConversationORM,
     ConversationStateTransitionORM,
@@ -18,13 +21,17 @@ from sentinelvoice.persistence.models import (
     OutboxProcessingReceiptORM,
 )
 from sentinelvoice.persistence.repositories import (
+    PostgresAuditRepository,
     PostgresConversationRepository,
     PostgresIngestionRepository,
     PostgresOutboxRepository,
     PostgresProcessingReceiptRepository,
 )
+from sentinelvoice.persistence.uow import PostgresUnitOfWork
 
 __all__ = [
+    "AuditChainHeadORM",
+    "AuditRecordORM",
     "AuditRepositoryProtocol",
     "Base",
     "ConversationORM",
@@ -36,11 +43,14 @@ __all__ = [
     "OutboxEventORM",
     "OutboxProcessingReceiptORM",
     "OutboxRepositoryProtocol",
+    "PostgresAuditRepository",
     "PostgresConversationRepository",
     "PostgresIngestionRepository",
     "PostgresOutboxRepository",
     "PostgresProcessingReceiptRepository",
+    "PostgresUnitOfWork",
     "ProcessingReceiptRepositoryProtocol",
+    "UnitOfWorkProtocol",
     "build_async_engine",
     "build_session_factory",
 ]

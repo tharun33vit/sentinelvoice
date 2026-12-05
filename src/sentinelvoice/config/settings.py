@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     api_host: str = Field(default="0.0.0.0", min_length=1)  # noqa: S104
     api_port: int = Field(default=8000, ge=1, le=65535)
+    api_auth_enabled: bool = Field(default=True)
+    api_bearer_token: SecretStr | None = Field(default=None)
 
     # Safety & policy governance
     active_policy_version: str = Field(
@@ -64,6 +66,9 @@ class Settings(BaseSettings):
     outbox_handler_timeout_seconds: float = Field(default=25.0, gt=0.0, le=3600.0)
     max_retry_attempts: int = Field(default=3, ge=1, le=20)
     retry_backoff_base_seconds: float = Field(default=0.5, ge=0.05, le=30.0)
+    outbox_worker_enabled: bool = Field(default=True)
+    outbox_shutdown_timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
+    audit_max_evidence_bytes: int = Field(default=16_384, ge=64, le=1_048_576)
 
     # Optional / explicitly fallible semantic evaluator
     llm_evaluator_enabled: bool = Field(default=False)
@@ -82,12 +87,31 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def validate_outbox_heartbeat_lt_lease(self) -> "Settings":
-        """Ensure heartbeat renewal fires strictly faster than lease expiration."""
+    def validate_runtime_security_settings(self) -> "Settings":
+        """Enforce heartbeat timing and fail-closed production authentication rules."""
         if self.outbox_heartbeat_interval_seconds >= self.outbox_lease_seconds:
             raise ValueError(
                 "outbox_heartbeat_interval_seconds must be strictly less than outbox_lease_seconds."
             )
+        if self.env in ("production", "staging"):
+            if not self.api_auth_enabled:
+                raise ValueError(
+                    "api_auth_enabled cannot be disabled in production or staging environments."
+                )
+            token = (
+                self.api_bearer_token.get_secret_value().strip()
+                if self.api_bearer_token is not None
+                else ""
+            )
+            if len(token) < 16:
+                raise ValueError(
+                    "api_bearer_token (>= 16 chars) must be configured in production and staging."
+                )
+        elif (
+            self.api_bearer_token is not None
+            and not self.api_bearer_token.get_secret_value().strip()
+        ):
+            raise ValueError("api_bearer_token cannot be blank when configured.")
         return self
 
 

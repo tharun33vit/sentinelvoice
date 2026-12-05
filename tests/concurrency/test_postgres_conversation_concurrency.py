@@ -89,6 +89,9 @@ async def test_concurrent_conflicting_transitions_allow_exactly_one_cas_winner(
     pg_conv_concurrency_engine: AsyncEngine,
 ) -> None:
     """15 concurrent workers racing at expected_state_version=1 yield 1 winner, 14 conflicts."""
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.persistence import PostgresAuditRepository, PostgresUnitOfWork
+
     session_factory = build_session_factory(pg_conv_concurrency_engine)
     repo = PostgresConversationRepository(session_factory)
     service = ConversationStateService(
@@ -96,6 +99,8 @@ async def test_concurrent_conflicting_transitions_allow_exactly_one_cas_winner(
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+        unit_of_work=PostgresUnitOfWork(session_factory),
     )
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
 
@@ -145,6 +150,9 @@ async def test_concurrent_duplicate_event_delivery_produces_one_transition(
     pg_conv_concurrency_engine: AsyncEngine,
 ) -> None:
     """15 concurrent redeliveries of the same triggering_event_id advance state once."""
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.persistence import PostgresAuditRepository, PostgresUnitOfWork
+
     session_factory = build_session_factory(pg_conv_concurrency_engine)
     repo = PostgresConversationRepository(session_factory)
     service = ConversationStateService(
@@ -152,6 +160,8 @@ async def test_concurrent_duplicate_event_delivery_produces_one_transition(
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+        unit_of_work=PostgresUnitOfWork(session_factory),
     )
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
 

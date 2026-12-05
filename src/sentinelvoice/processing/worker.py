@@ -1,15 +1,23 @@
 """Asynchronous PostgreSQL transactional outbox worker with lease heartbeats."""
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from sentinelvoice.audit.models import (
+    AuditActorType,
+    AuditEntryInput,
+    AuditEventCategory,
+)
 from sentinelvoice.config.settings import Settings
 from sentinelvoice.domain.errors import (
     DatabaseUnavailableError,
@@ -17,6 +25,7 @@ from sentinelvoice.domain.errors import (
     OutboxLeaseLostError,
     PermanentHandlerError,
     RetryableHandlerError,
+    SentinelVoiceError,
 )
 from sentinelvoice.domain.models import OutboxRecord, OutboxStatus
 from sentinelvoice.observability.interfaces import MetricsRecorderProtocol
@@ -24,6 +33,9 @@ from sentinelvoice.observability.logging import redact_sensitive_fields
 from sentinelvoice.observability.metrics import InMemoryMetricsRecorder
 from sentinelvoice.persistence.interfaces import OutboxRepositoryProtocol
 from sentinelvoice.processing.interfaces import OutboxEventHandlerProtocol
+
+if TYPE_CHECKING:
+    from sentinelvoice.audit.interfaces import AuditTrailServiceProtocol
 
 _logger = logging.getLogger("sentinelvoice.worker")
 
@@ -48,7 +60,7 @@ class OutboxWorkerConfig(BaseModel):
     handler_timeout_seconds: float = Field(default=25.0, gt=0.0, le=3600.0)
 
     @model_validator(mode="after")
-    def validate_heartbeat_lt_lease(self) -> "OutboxWorkerConfig":
+    def validate_heartbeat_lt_lease(self) -> OutboxWorkerConfig:
         """Ensure lease renewal runs strictly faster than lease expiration."""
         if self.heartbeat_interval_seconds >= self.lease_duration_seconds:
             raise ValueError(
@@ -57,7 +69,7 @@ class OutboxWorkerConfig(BaseModel):
         return self
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> "OutboxWorkerConfig":
+    def from_settings(cls, settings: Settings) -> OutboxWorkerConfig:
         """Build validated worker configuration from application Settings."""
         return cls(
             batch_size=settings.outbox_batch_size,
@@ -83,6 +95,7 @@ class OutboxWorker:
         config: OutboxWorkerConfig,
         metrics: MetricsRecorderProtocol | None = None,
         clock: Callable[[], datetime] | None = None,
+        audit_service: AuditTrailServiceProtocol | None = None,
     ) -> None:
         self._outbox_repo = outbox_repository
         self._handler = handler
@@ -91,12 +104,14 @@ class OutboxWorker:
             metrics if metrics is not None else InMemoryMetricsRecorder()
         )
         self._clock: Callable[[], datetime] = clock if clock is not None else _default_utc_clock
+        self._audit_service = audit_service
 
         self._stop_event = asyncio.Event()
         self._dispatcher_task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._active_concurrency = 0
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
+        self._fatal_error: str | None = None
 
     @property
     def metrics(self) -> MetricsRecorderProtocol:
@@ -108,15 +123,39 @@ class OutboxWorker:
         """Current number of actively executing outbox handlers."""
         return self._active_concurrency
 
+    @property
+    def fatal_error(self) -> str | None:
+        """Return sanitized error type if the background dispatcher crashed fatally."""
+        return self._fatal_error
+
+    @property
+    def is_running(self) -> bool:
+        """Return True while the background dispatcher task is active."""
+        return self._dispatcher_task is not None and not self._dispatcher_task.done()
+
+    @property
+    def is_healthy(self) -> bool:
+        """Return False if the dispatcher failed fatally or exited without stop()."""
+        if self._fatal_error is not None:
+            return False
+        if (
+            self._dispatcher_task is not None
+            and self._dispatcher_task.done()
+            and not self._stop_event.is_set()
+        ):
+            return False
+        return True
+
     async def start(self) -> None:
         """Start background polling loop (idempotent if already started)."""
-        if self._dispatcher_task is not None and not self._dispatcher_task.done():
+        if self.is_running:
             return
+        self._fatal_error = None
         self._stop_event.clear()
         self._dispatcher_task = asyncio.create_task(self._run_loop())
 
     async def stop(self, *, timeout_seconds: float = 10.0) -> None:
-        """Signal shutdown, drain in-flight tasks up to timeout, and cancel remaining tasks."""
+        """Signal shutdown, retrieve dispatcher state, drain in-flight tasks, and cancel."""
         self._stop_event.set()
         if self._dispatcher_task is not None:
             try:
@@ -125,6 +164,14 @@ class OutboxWorker:
                 self._dispatcher_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._dispatcher_task
+            except Exception as exc:
+                safe_type = type(exc).__name__
+                if self._fatal_error is None:
+                    self._fatal_error = safe_type
+                _logger.error(
+                    "outbox_worker_dispatcher_stopped_with_error %s",
+                    redact_sensitive_fields({"error_type": safe_type}),
+                )
             self._dispatcher_task = None
 
         if self._active_tasks:
@@ -186,18 +233,30 @@ class OutboxWorker:
         return claimed_count
 
     async def _run_loop(self) -> None:
-        """Continuous polling loop until stop() is signaled."""
-        while not self._stop_event.is_set():
-            claimed = await self.run_once()
-            if claimed > 0 and len(self._active_tasks) < self._config.max_concurrency:
-                continue
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self._config.poll_interval_seconds,
-                )
-            except TimeoutError:
-                continue
+        """Continuous polling loop until stop() is signaled or a fatal error occurs."""
+        try:
+            while not self._stop_event.is_set():
+                claimed = await self.run_once()
+                if claimed > 0 and len(self._active_tasks) < self._config.max_concurrency:
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=self._config.poll_interval_seconds,
+                    )
+                except TimeoutError:
+                    continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe_type = type(exc).__name__
+            self._fatal_error = safe_type
+            self._metrics.increment("outbox_worker_fatal_errors_total")
+            _logger.critical(
+                "outbox_worker_dispatcher_failed %s",
+                redact_sensitive_fields({"error_type": safe_type}),
+            )
+            raise
 
     async def _run_guarded(self, record: OutboxRecord) -> None:
         """Track concurrency gauge and release semaphore around _process_record."""
@@ -374,6 +433,16 @@ class OutboxWorker:
                     "outbox_dead_letter_total",
                     labels={"reason": "retries_exhausted"},
                 )
+            await self._emit_outbox_audit(
+                record=record,
+                category=(
+                    AuditEventCategory.OUTBOX_DEAD_LETTER
+                    if new_status == OutboxStatus.DEAD_LETTER
+                    else AuditEventCategory.OUTBOX_RETRY
+                ),
+                error_code=error_code,
+                attempt=record.attempt_count + 1,
+            )
             _logger.warning(
                 "outbox_event_retry_recorded %s",
                 redact_sensitive_fields(
@@ -419,6 +488,12 @@ class OutboxWorker:
                 "outbox_dead_letter_total",
                 labels={"reason": "permanent_failure"},
             )
+            await self._emit_outbox_audit(
+                record=record,
+                category=AuditEventCategory.OUTBOX_DEAD_LETTER,
+                error_code=error_code,
+                attempt=record.attempt_count + 1,
+            )
             _logger.error(
                 "outbox_event_permanent_dead_letter %s",
                 redact_sensitive_fields(
@@ -440,4 +515,59 @@ class OutboxWorker:
             _logger.warning(
                 "outbox_permanent_failure_db_unavailable %s",
                 redact_sensitive_fields({"outbox_id": str(record.id)}),
+            )
+
+    async def _emit_outbox_audit(
+        self,
+        *,
+        record: OutboxRecord,
+        category: AuditEventCategory,
+        error_code: str,
+        attempt: int,
+    ) -> None:
+        """Record operational outbox diagnostics using explicitly documented best-effort policy."""
+        if self._audit_service is None:
+            self._metrics.increment(
+                "outbox_operational_audit_skipped_total",
+                labels={"category": category.value},
+            )
+            _logger.warning(
+                "outbox_operational_audit_skipped reason=AUDIT_SERVICE_NOT_CONFIGURED category=%s",
+                category.value,
+            )
+            return
+        raw_conv = record.payload.get("conversation_id")
+        conversation_id = raw_conv if isinstance(raw_conv, str) and raw_conv.strip() else None
+        try:
+            await self._audit_service.record_event(
+                AuditEntryInput(
+                    event_id=record.ingestion_event_id,
+                    conversation_id=conversation_id,
+                    ingestion_event_id=record.ingestion_event_id,
+                    outbox_event_id=record.id,
+                    event_type=category,
+                    actor_type=AuditActorType.OUTBOX_WORKER,
+                    actor_reference="outbox_worker",
+                    reason_code=error_code,
+                    structured_evidence={
+                        "attempt": attempt,
+                        "reclaim_count": record.reclaim_count,
+                        "error_code": error_code,
+                    },
+                    occurred_at=self._clock(),
+                    correlation_id=conversation_id or str(record.ingestion_event_id),
+                    idempotency_key=(
+                        f"outbox-{category.value.lower()}:{record.id}:{record.reclaim_count}:{attempt}"
+                    ),
+                )
+            )
+        except SentinelVoiceError as exc:
+            self._metrics.increment(
+                "outbox_operational_audit_failed_total",
+                labels={"category": category.value, "error_code": exc.error_code},
+            )
+            _logger.warning(
+                "outbox_operational_audit_failed category=%s error_code=%s",
+                category.value,
+                exc.error_code,
             )

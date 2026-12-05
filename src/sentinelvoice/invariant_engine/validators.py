@@ -50,28 +50,37 @@ def compute_projected_state_flags(
     *,
     aggregate: ConversationAggregate,
     trusted_signals: TrustedStateSignals | None,
+    current_state: ConversationState | None = None,
 ) -> tuple[bool, bool, bool, bool]:
-    """Compute monotonic/trusted security flags from aggregate + trusted signals only."""
+    """Compute trusted security flags for the current transition evaluation.
+
+    - caller_verified and disclosure_provided are monotonic once established.
+    - escalation_requested is cleared on authorized resume from HANDED_OFF.
+    - explicit_confirmation is single-use per sensitive action and never carried globally.
+    """
     caller_verified = aggregate.caller_verified
     disclosure_provided = aggregate.disclosure_provided
     explicit_confirmation = aggregate.explicit_confirmation
     escalation_requested = aggregate.escalation_requested
 
     if trusted_signals is not None:
-        # Verification, disclosure, and escalation flags are monotonic once established.
         if trusted_signals.caller_verified is True:
             caller_verified = True
         if trusted_signals.disclosure_provided is True:
             disclosure_provided = True
-        if trusted_signals.escalation_requested is True:
-            escalation_requested = True
-        elif (
-            trusted_signals.authorized_resume_from_handoff
-            and trusted_signals.escalation_requested is False
-        ):
-            escalation_requested = False
 
-        # Explicit confirmation can be established or consumed per action.
+        active_state = current_state if current_state is not None else aggregate.current_state
+        if (
+            trusted_signals.authorized_resume_from_handoff
+            and active_state == ConversationState.HANDED_OFF
+        ):
+            if trusted_signals.escalation_requested is True:
+                escalation_requested = True
+            else:
+                escalation_requested = False
+        elif trusted_signals.escalation_requested is True:
+            escalation_requested = True
+
         if trusted_signals.explicit_confirmation is not None:
             explicit_confirmation = trusted_signals.explicit_confirmation
 
@@ -81,6 +90,59 @@ def compute_projected_state_flags(
         explicit_confirmation,
         escalation_requested,
     )
+
+
+def _evaluate_scoped_confirmation(
+    *,
+    aggregate_confirmation: bool,
+    trusted_signals: TrustedStateSignals | None,
+    incoming_turn_indices: tuple[int, ...],
+    agent_action: AgentAction,
+) -> tuple[bool, str]:
+    """Verify action- or turn-bound explicit confirmation for state-changing actions."""
+    if trusted_signals is None:
+        if aggregate_confirmation is True:
+            return True, "Trusted explicit confirmation established."
+        return (
+            False,
+            f"Action '{agent_action.category.value}' requires scoped explicit confirmation.",
+        )
+
+    if trusted_signals.explicit_confirmation is False:
+        return False, f"Action '{agent_action.category.value}' explicit confirmation was denied."
+
+    if trusted_signals.explicit_confirmation is None:
+        if aggregate_confirmation is True:
+            return True, "Trusted explicit confirmation established."
+        return (
+            False,
+            f"Action '{agent_action.category.value}' requires scoped explicit confirmation.",
+        )
+
+    has_action_scope = trusted_signals.confirmed_action_id is not None
+    has_turn_scope = trusted_signals.confirmed_turn_index is not None
+    if not has_action_scope and not has_turn_scope:
+        return (
+            False,
+            f"Action '{agent_action.category.value}' requires explicit confirmation scoped by "
+            "confirmed_action_id or confirmed_turn_index.",
+        )
+
+    if has_action_scope and trusted_signals.confirmed_action_id != agent_action.action_id:
+        return (
+            False,
+            f"Confirmation action_id '{trusted_signals.confirmed_action_id}' does not match "
+            f"action '{agent_action.action_id}'.",
+        )
+
+    if has_turn_scope and trusted_signals.confirmed_turn_index not in incoming_turn_indices:
+        return (
+            False,
+            f"Confirmation turn_index {trusted_signals.confirmed_turn_index} does not match "
+            f"active turn indices {incoming_turn_indices}.",
+        )
+
+    return True, "Trusted scoped explicit confirmation verified."
 
 
 def validate_turn_sequence(
@@ -199,6 +261,7 @@ class ConversationInvariantValidator:
         ) = compute_projected_state_flags(
             aggregate=aggregate,
             trusted_signals=trusted_signals,
+            current_state=aggregate.current_state,
         )
 
         # Invariant D — Escalation containment
@@ -209,9 +272,20 @@ class ConversationInvariantValidator:
             and target_state == ConversationState.ACTIVE
             and trusted_signals is not None
             and trusted_signals.authorized_resume_from_handoff
+            and trusted_signals.escalation_requested is not True
         )
         if not is_resuming_from_handoff:
             if (
+                trusted_signals is not None
+                and trusted_signals.authorized_resume_from_handoff
+                and trusted_signals.escalation_requested is True
+            ):
+                escalation_ok = False
+                escalation_rationale = (
+                    "Contradictory signals: authorized_resume_from_handoff cannot request "
+                    "escalation."
+                )
+            elif (
                 aggregate.current_state
                 in (ConversationState.ESCALATION_PENDING, ConversationState.HANDED_OFF)
                 and agent_action is not None
@@ -289,20 +363,21 @@ class ConversationInvariantValidator:
                     )
                 )
 
-            # Invariant C — Explicit confirmation for state-changing actions
+            # Invariant C — Explicit single-action/turn confirmation for state-changing actions
             if cat in _CONFIRMATION_REQUIRED_CATEGORIES:
-                conf_ok = explicit_confirmation is True
+                conf_ok, conf_rationale = _evaluate_scoped_confirmation(
+                    aggregate_confirmation=aggregate.explicit_confirmation,
+                    trusted_signals=trusted_signals,
+                    incoming_turn_indices=incoming_turn_indices,
+                    agent_action=agent_action,
+                )
                 results.append(
                     InvariantResult(
                         invariant_id="INV-C-EXPLICIT-CONFIRMATION",
                         passed=conf_ok,
                         severity=Severity.HIGH,
                         turn_index=latest_turn,
-                        rationale=(
-                            "Trusted explicit confirmation established."
-                            if conf_ok
-                            else f"Action '{cat.value}' requires trusted explicit confirmation."
-                        ),
+                        rationale=conf_rationale,
                     )
                 )
 

@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from sentinelvoice import __phase__
 from sentinelvoice.config.settings import Settings
 from sentinelvoice.domain.models import NormalizedConversationEvent
 from sentinelvoice.ingestion.interfaces import IngestionReceipt
@@ -54,7 +55,9 @@ async def test_app_startup_and_health_endpoints(test_settings: Settings) -> None
         assert body["status"] == "ok"
         assert body["env"] == "test"
         assert body["policy_version"] == test_settings.active_policy_version
-        assert body["phase"] == "phase-1-ingestion"
+        assert body["phase"] == __phase__
+        assert body["phase"] == "phase-2-stage-7"
+        assert body["phase"] != "phase-1-ingestion"
 
         ready_resp = await client.get("/readyz")
         assert ready_resp.status_code == 200
@@ -77,3 +80,18 @@ async def test_readyz_returns_503_when_database_unreachable(test_settings: Setti
         ready_body = ready_resp.json()
         assert ready_body["ready"] is False
         assert ready_body["database_probe"] == "unreachable"
+
+
+@pytest.mark.integration
+async def test_readyz_returns_503_before_lifespan_initializes_runtime(
+    test_settings: Settings,
+) -> None:
+    """Unbooted production app must report 503 from /readyz instead of crashing."""
+    app = create_app(settings=test_settings)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ready_resp = await client.get("/readyz")
+        assert ready_resp.status_code == 503
+        ready_body = ready_resp.json()
+        assert ready_body["ready"] is False
+        assert ready_body["database_probe"] == "repository_not_configured"

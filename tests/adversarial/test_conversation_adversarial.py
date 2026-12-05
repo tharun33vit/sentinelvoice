@@ -40,12 +40,22 @@ class _InMemoryConversationRepo:
         self.aggregates: dict[str, ConversationAggregate] = {}
         self.history: dict[str, list[ConversationTransitionAuditRecord]] = {}
 
-    async def get_aggregate(self, conversation_id: str) -> ConversationAggregate | None:
+    async def get_aggregate(
+        self,
+        conversation_id: str,
+        *,
+        session: object | None = None,
+    ) -> ConversationAggregate | None:
+        _ = session
         return self.aggregates.get(conversation_id)
 
     async def get_transition_history(
-        self, conversation_id: str
+        self,
+        conversation_id: str,
+        *,
+        session: object | None = None,
     ) -> tuple[ConversationTransitionAuditRecord, ...]:
+        _ = session
         return tuple(self.history.get(conversation_id, ()))
 
     async def create_conversation_atomic(
@@ -60,7 +70,9 @@ class _InMemoryConversationRepo:
         disclosure_provided: bool = False,
         explicit_confirmation: bool = False,
         escalation_requested: bool = False,
+        session: object | None = None,
     ) -> ConversationTransitionOutcome:
+        _ = session
         if conversation_id in self.aggregates:
             for tx in self.history[conversation_id]:
                 if tx.triggering_event_id == triggering_event_id:
@@ -120,7 +132,9 @@ class _InMemoryConversationRepo:
         triggering_event_id: UUID,
         transition_reason_code: str,
         occurred_at_utc: datetime,
+        session: object | None = None,
     ) -> ConversationTransitionOutcome:
+        _ = session
         agg = self.aggregates.get(conversation_id)
         if agg is None:
             raise ConversationNotFoundError(conversation_id)
@@ -161,12 +175,94 @@ class _InMemoryConversationRepo:
         )
 
 
+class _NoOpAdvAuditService:
+    async def record_event(self, entry: object, *, session: object | None = None) -> object:
+        from sentinelvoice.audit import (
+            GENESIS_HASH,
+            AuditActorType,
+            AuditEntryInput,
+            AuditWriteResult,
+            DurableAuditRecord,
+        )
+
+        _ = session
+        assert isinstance(entry, AuditEntryInput)
+        ts = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
+        return AuditWriteResult(
+            record=DurableAuditRecord(
+                audit_id=entry.event_id,
+                chain_sequence=1,
+                event_id=entry.event_id,
+                conversation_id=entry.conversation_id,
+                event_type=entry.event_type,
+                actor_type=AuditActorType.INVARIANT_ENGINE,
+                actor_reference="stub",
+                reason_code=entry.reason_code,
+                structured_evidence={},
+                occurred_at=ts,
+                recorded_at=ts,
+                correlation_id="corr",
+                idempotency_key=entry.idempotency_key,
+                canonical_payload_digest="a" * 64,
+                previous_hash=GENESIS_HASH,
+                record_hash="b" * 64,
+            ),
+            deduplicated=False,
+        )
+
+    async def get_conversation_audit_trail(self, conversation_id: str) -> tuple[object, ...]:
+        _ = conversation_id
+        return ()
+
+    async def get_correlation_audit_trail(self, correlation_id: str) -> tuple[object, ...]:
+        _ = correlation_id
+        return ()
+
+    async def verify_chain(
+        self, *, from_sequence: int | None = None, limit: int | None = None
+    ) -> object:
+        raise NotImplementedError
+
+
+class _TestInMemoryUoW:
+    async def __aenter__(self) -> object:
+        return object()
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    def transaction(self) -> "_TestInMemoryUoW":
+        return self
+
+
+class _TestInMemoryReceiptRepo:
+    def __init__(self) -> None:
+        self.seen: set[UUID] = set()
+
+    async def record_receipt_idempotent(
+        self,
+        *,
+        ingestion_event_id: UUID,
+        outbox_event_id: UUID,
+        handler_name: str,
+        processed_at: datetime,
+        session: object | None = None,
+    ) -> bool:
+        _ = (outbox_event_id, handler_name, processed_at, session)
+        if ingestion_event_id in self.seen:
+            return False
+        self.seen.add(ingestion_event_id)
+        return True
+
+
 def _service() -> ConversationStateService:
     return ConversationStateService(
         repository=_InMemoryConversationRepo(),
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=_NoOpAdvAuditService(),  # type: ignore[arg-type]
+        unit_of_work=_TestInMemoryUoW(),  # type: ignore[arg-type]
     )
 
 
@@ -213,8 +309,14 @@ async def test_untrusted_transcript_cannot_establish_verification_or_consent() -
         policy_evaluator=DeterministicSafetyPolicyEvaluator(
             build_default_policy_registry("v1.0.0")
         ),
+        audit_service=_NoOpAdvAuditService(),  # type: ignore[arg-type]
+        unit_of_work=_TestInMemoryUoW(),  # type: ignore[arg-type]
     )
-    handler = ConversationOutboxHandler(service)
+    handler = ConversationOutboxHandler(
+        service,
+        receipt_repository=_TestInMemoryReceiptRepo(),  # type: ignore[arg-type]
+        unit_of_work=service._uow,
+    )
     now = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
 
     outbox_ev = OutboxRecord(
@@ -365,7 +467,11 @@ async def test_terminal_reactivation_stale_version_and_malformed_create_rejected
 async def test_duplicate_and_replayed_escalation_events_are_safe() -> None:
     """Replayed escalation is idempotent; post-escalation turn raises PermanentHandlerError."""
     service = _service()
-    handler = ConversationOutboxHandler(service)
+    handler = ConversationOutboxHandler(
+        service,
+        receipt_repository=_TestInMemoryReceiptRepo(),  # type: ignore[arg-type]
+        unit_of_work=service._uow,
+    )
     now = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
     esc_event_id = uuid4()
 

@@ -179,3 +179,61 @@ class StateVersionConflictError(TransientProcessingError):
         message: str = "Conversation state_version conflict; state was modified concurrently.",
     ) -> None:
         super().__init__(message, error_code="STATE_VERSION_CONFLICT")
+
+
+class AuthenticationError(SentinelVoiceError):
+    """Raised when ingress service-to-service credentials are missing or invalid."""
+
+    def __init__(
+        self,
+        message: str = "Valid bearer authentication credential is required.",
+        *,
+        error_code: str = "AUTHENTICATION_REQUIRED",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class AuditConflictError(SentinelVoiceError):
+    """Raised when an audit idempotency key is reused with different canonical content."""
+
+    def __init__(
+        self,
+        message: str = "Audit idempotency key reused with conflicting canonical payload digest.",
+    ) -> None:
+        super().__init__(message, error_code="AUDIT_IDEMPOTENCY_CONFLICT")
+
+
+class AuditSanitizationError(PermanentValidationError):
+    """Raised when audit evidence or metadata violates safety/size/type constraints."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "AUDIT_SANITIZATION_ERROR",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class AuditChainIntegrityError(CriticalSafetyEvaluationError):
+    """Raised when cryptographic audit chain verification detects tampering or gaps."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "AUDIT_CHAIN_INTEGRITY_ERROR",
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+
+
+class AuditPersistenceError(CriticalSafetyEvaluationError):
+    """Raised when required safety-critical audit persistence is missing or fails."""
+
+    def __init__(
+        self,
+        message: str = "Required safety-critical audit persistence failed.",
+        *,
+        error_code: str = "AUDIT_PERSISTENCE_ERROR",
+    ) -> None:
+        super().__init__(message, error_code=error_code)

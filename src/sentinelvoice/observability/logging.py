@@ -9,15 +9,51 @@ _SENSITIVE_KEYS = frozenset(
     {
         "api_key",
         "authorization",
+        "cookie",
+        "cvc",
+        "cvv",
+        "database_url",
+        "llm_api_key",
+        "original_text",
+        "pan",
         "password",
+        "pin",
+        "raw_body",
+        "raw_payload",
+        "raw_transcript",
         "secret",
+        "set_cookie",
+        "ssn",
+        "text",
         "token",
         "transcript",
-        "text",
-        "llm_api_key",
-        "database_url",
+        "utterance",
+        "utterance_summary",
     }
 )
+
+_SUBSTRING_SENSITIVE_PATTERNS = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "api_key",
+    "apikey",
+    "credential",
+    "private_key",
+    "card_number",
+    "account_number",
+    "routing_number",
+    "transcript",
+)
+
+
+def _is_sensitive_log_key(key: str) -> bool:
+    """Return True if a key matches exact or compound sensitive field patterns."""
+    normalized = key.strip().lower()
+    if normalized in _SENSITIVE_KEYS:
+        return True
+    return any(pattern in normalized for pattern in _SUBSTRING_SENSITIVE_PATTERNS)
 
 
 def _redact_value(value: Any) -> Any:
@@ -35,7 +71,7 @@ def redact_sensitive_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return a recursively sanitized copy masking sensitive keys before logging."""
     sanitized: dict[str, Any] = {}
     for key, value in payload.items():
-        if key.lower() in _SENSITIVE_KEYS:
+        if isinstance(key, str) and _is_sensitive_log_key(key):
             sanitized[key] = "[REDACTED]"
         else:
             sanitized[key] = _redact_value(value)

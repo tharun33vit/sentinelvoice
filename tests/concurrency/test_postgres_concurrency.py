@@ -93,9 +93,30 @@ async def test_50_concurrent_identical_submissions_create_one_event(
         database_url=db_url,
         db_pool_size=25,
         db_max_overflow=30,
+        api_auth_enabled=False,
     )
-    app = create_app(settings=settings)
     session_factory = build_session_factory(pg_concurrency_engine)
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.ingestion.service import EventIngestionService
+    from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
+    from sentinelvoice.persistence import (
+        PostgresAuditRepository,
+        PostgresIngestionRepository,
+        PostgresUnitOfWork,
+    )
+
+    ing_repo = PostgresIngestionRepository(session_factory)
+    app = create_app(
+        settings=settings,
+        ingestion_repository=ing_repo,
+        ingestion_service=EventIngestionService(
+            normalizer=DeterministicEventNormalizer(),
+            repository=ing_repo,
+            max_transcript_turns=settings.max_transcript_turns,
+            audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+            unit_of_work=PostgresUnitOfWork(session_factory),
+        ),
+    )
 
     payload = {
         "source_system": "concurrency-src",
@@ -161,9 +182,30 @@ async def test_50_concurrent_conflicting_submissions_preserve_winner(
         database_url=db_url,
         db_pool_size=25,
         db_max_overflow=30,
+        api_auth_enabled=False,
     )
-    app = create_app(settings=settings)
     session_factory = build_session_factory(pg_concurrency_engine)
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.ingestion.service import EventIngestionService
+    from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
+    from sentinelvoice.persistence import (
+        PostgresAuditRepository,
+        PostgresIngestionRepository,
+        PostgresUnitOfWork,
+    )
+
+    ing_repo = PostgresIngestionRepository(session_factory)
+    app = create_app(
+        settings=settings,
+        ingestion_repository=ing_repo,
+        ingestion_service=EventIngestionService(
+            normalizer=DeterministicEventNormalizer(),
+            repository=ing_repo,
+            max_transcript_turns=settings.max_transcript_turns,
+            audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+            unit_of_work=PostgresUnitOfWork(session_factory),
+        ),
+    )
 
     payload_a = {
         "source_system": "concurrency-src",

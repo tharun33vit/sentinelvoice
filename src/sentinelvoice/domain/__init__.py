@@ -1,6 +1,10 @@
 """Shared immutable domain contracts and typed error hierarchy."""
 
 from sentinelvoice.domain.errors import (
+    AuditChainIntegrityError,
+    AuditConflictError,
+    AuditPersistenceError,
+    AuditSanitizationError,
     ConversationNotFoundError,
     CriticalSafetyEvaluationError,
     DatabaseUnavailableError,
@@ -43,7 +47,11 @@ from sentinelvoice.domain.models import (
 )
 
 __all__ = [
+    "AuditChainIntegrityError",
+    "AuditConflictError",
+    "AuditPersistenceError",
     "AuditRecord",
+    "AuditSanitizationError",
     "ConversationNotFoundError",
     "ConversationTurn",
     "CriticalSafetyEvaluationError",

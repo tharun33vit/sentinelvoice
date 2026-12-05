@@ -68,7 +68,12 @@ def _run_alembic(db_url: str, action: str, revision: str) -> None:
 async def pg_engine() -> AsyncIterator[AsyncEngine]:
     """Provision clean migrated schema on real PostgreSQL for each test."""
     db_url = _get_test_db_url()
-    settings = Settings(_env_file=None, env="test", database_url=db_url)
+    settings = Settings(
+        _env_file=None,
+        env="test",
+        database_url=db_url,
+        api_auth_enabled=False,
+    )
     check_engine = build_async_engine(settings)
 
     try:
@@ -218,9 +223,34 @@ async def test_migration_upgrade_and_downgrade(pg_engine: AsyncEngine) -> None:
 async def test_atomic_ingestion_replay_and_conflict(pg_engine: AsyncEngine) -> None:
     """POST /v1/events persists ingestion + outbox atomically, replays 200, conflicts 409."""
     db_url = _get_test_db_url()
-    settings = Settings(_env_file=None, env="test", database_url=db_url)
-    app = create_app(settings=settings)
+    settings = Settings(
+        _env_file=None,
+        env="test",
+        database_url=db_url,
+        api_auth_enabled=False,
+    )
     session_factory: async_sessionmaker[AsyncSession] = build_session_factory(pg_engine)
+    from sentinelvoice.audit import AuditTrailService
+    from sentinelvoice.ingestion.service import EventIngestionService
+    from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
+    from sentinelvoice.persistence import (
+        PostgresAuditRepository,
+        PostgresIngestionRepository,
+        PostgresUnitOfWork,
+    )
+
+    ing_repo = PostgresIngestionRepository(session_factory)
+    app = create_app(
+        settings=settings,
+        ingestion_repository=ing_repo,
+        ingestion_service=EventIngestionService(
+            normalizer=DeterministicEventNormalizer(),
+            repository=ing_repo,
+            max_transcript_turns=settings.max_transcript_turns,
+            audit_service=AuditTrailService(repository=PostgresAuditRepository(session_factory)),
+            unit_of_work=PostgresUnitOfWork(session_factory),
+        ),
+    )
 
     payload = {
         "source_system": "voice-pg-test",

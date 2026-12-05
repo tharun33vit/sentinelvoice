@@ -1,6 +1,7 @@
 """Shared Pytest fixtures for SentinelVoice tests."""
 
 import pytest
+from pydantic import SecretStr
 
 from sentinelvoice.config.settings import Settings
 
@@ -12,4 +13,5 @@ def test_settings() -> Settings:
         env="test",
         log_level="WARNING",
         database_url="postgresql+asyncpg://sentinelvoice:test@localhost:5432/sentinelvoice_test",
+        api_bearer_token=SecretStr("test-ingress-bearer-token-123456"),
     )

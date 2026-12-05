@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -42,6 +43,20 @@ _VALID_CONVERSATION_STATE_LIST = (
     "('created', 'active', 'escalation_pending', 'handed_off', 'completed', 'aborted')"
 )
 _VALID_CONVERSATION_STATE_SQL = f"current_state IN {_VALID_CONVERSATION_STATE_LIST}"
+_VALID_AUDIT_EVENT_TYPES_SQL = (
+    "event_type IN ("
+    "'INGESTION_ACCEPTED', 'INGESTION_REJECTED', 'POLICY_EVALUATED', "
+    "'ACTION_ALLOWED', 'ACTION_BLOCKED', 'ACTION_ESCALATED', 'CONFIRMATION_REQUIRED', "
+    "'CONVERSATION_STATE_CHANGED', 'CONVERSATION_HANDED_OFF', 'CONVERSATION_COMPLETED', "
+    "'OUTBOX_RETRY', 'OUTBOX_DEAD_LETTER', 'INVARIANT_VIOLATION'"
+    ")"
+)
+_VALID_AUDIT_ACTOR_TYPES_SQL = (
+    "actor_type IN ("
+    "'external_system', 'ingestion_gateway', 'policy_engine', 'invariant_engine', "
+    "'outbox_worker', 'authorized_operator', 'voice_agent', 'caller', 'audit_system'"
+    ")"
+)
 
 
 class Base(DeclarativeBase):
@@ -285,4 +300,89 @@ class ConversationStateTransitionORM(Base):
             name="turn_snapshot_nonneg",
         ),
         Index("ix_conv_transitions_conv_occurred", "conversation_id", "occurred_at"),
+    )
+
+
+class AuditChainHeadORM(Base):
+    """Row-locked singleton chain anchor serializing tamper-evident audit appends."""
+
+    __tablename__ = "audit_chain_head"
+
+    chain_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    head_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    head_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint("head_sequence >= 0", name="head_seq_nonneg"),
+        CheckConstraint("char_length(head_hash) = 64", name="head_hash_len"),
+    )
+
+
+class AuditRecordORM(Base):
+    """Append-only, hash-chained durable audit ledger for security and lifecycle events."""
+
+    __tablename__ = "audit_records"
+
+    audit_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    chain_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    event_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ingestion_event_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(
+            "ingestion_events.id",
+            name="fk_audit_ingestion_event_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+    outbox_event_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(
+            "outbox_events.id",
+            name="fk_audit_outbox_event_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    action_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision_outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    policy_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    policy_set_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    structured_evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    correlation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    canonical_payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    previous_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    record_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("chain_sequence", name="uq_audit_records_chain_sequence"),
+        UniqueConstraint("idempotency_key", name="uq_audit_records_idempotency_key"),
+        UniqueConstraint("record_hash", name="uq_audit_records_record_hash"),
+        CheckConstraint("chain_sequence >= 1", name="chain_seq_pos"),
+        CheckConstraint(_VALID_AUDIT_EVENT_TYPES_SQL, name="event_type_valid"),
+        CheckConstraint(_VALID_AUDIT_ACTOR_TYPES_SQL, name="actor_type_valid"),
+        CheckConstraint(
+            "policy_set_digest IS NULL OR char_length(policy_set_digest) = 64",
+            name="policy_digest_len",
+        ),
+        CheckConstraint("char_length(canonical_payload_digest) = 64", name="payload_digest_len"),
+        CheckConstraint("char_length(previous_hash) = 64", name="prev_hash_len"),
+        CheckConstraint("char_length(record_hash) = 64", name="record_hash_len"),
+        Index("ix_audit_records_conv_seq", "conversation_id", "chain_sequence"),
+        Index("ix_audit_records_corr_seq", "correlation_id", "chain_sequence"),
+        Index("ix_audit_records_type_recorded", "event_type", "recorded_at"),
+        Index("ix_audit_records_event_id", "event_id"),
     )

@@ -1,36 +1,54 @@
-# SentinelVoice — Submission Overview (Phase 1)
+# SentinelVoice — Final Submission
 
-- **Challenge:** Yubi Engineering Campus Challenge — Problem 4 (AI Voice Agent Safety & Invariant Verification)
-- **Project:** SentinelVoice
-- **Milestone:** Phase 1 Complete (Hardened Event Ingestion, Normalization & Lease-Fenced PostgreSQL Outbox)
+- **Challenge:** Yubi Engineering Campus Challenge — Problem 4: AI Voice Agent Safety & Invariant Verification
+- **Status:** Phase 2 Stage 7 + R4 Hardening & PostgreSQL Benchmarking + Phase 11 Demo Complete
 
----
+## 1. Problem Definition
 
-## Implemented Architecture & Guarantees
+Autonomous voice agents executing financial or account operations cannot safely rely on raw conversation transcripts or LLM judgment for authorization. Untrusted caller utterances can spoof confirmation or verification intent, while LLMs remain probabilistic and vulnerable to prompt injection. Safety enforcement must isolate untrusted transcripts from deterministic policy evaluation, conversation state invariants, atomic persistence, and tamper-evident audit logging.
 
-1. **Modular Monolith Foundation:** 11 decoupled modules under `src/sentinelvoice/` communicating via immutable Pydantic v2 domain models and `Protocol` interfaces, with strict startup `Settings` validation and recursive sensitive-field log redaction (`redact_sensitive_fields` across mappings, lists, and tuples).
-2. **Hardened Ingestion API (`POST /v1/events`):**
-   - Requires `X-Idempotency-Key` (`400` if missing/blank).
-   - Enforces `max_payload_bytes` via both early `Content-Length` checks and streaming chunk accounting (`_read_bounded_body`) that aborts chunked payloads immediately (`413`) without buffering unbounded bodies in RAM.
-   - Rejects malformed JSON and non-RFC-8259 constants (`NaN`, `Infinity`, `-Infinity` via `parse_constant` and `allow_nan=False`) with `400 MALFORMED_JSON`.
-3. **Evidence-Preserving Normalization & Digesting:** `DeterministicEventNormalizer` enforces UTF-8/surrogate/NUL checks, strips invisible BiDi/C0 control characters while retaining `original_text`, applies Unicode `NFC` (never `NFKC`, preserving financial amounts/symbols), normalizes timestamps to UTC, rejects duplicate `turn_index`, and computes canonical SHA-256 digests.
-4. **Atomic Idempotency & PostgreSQL Migrations:** [migration 0001](alembic/versions/0001_initial_ingestion_and_outbox.py) and [migration 0002](alembic/versions/0002_outbox_lease_and_constraints.py) manage `ingestion_events` and `outbox_events` with `JSONB`, `CHECK` constraints, and `UNIQUE(source_system, idempotency_key)`. `PostgresIngestionRepository` uses atomic `INSERT ... ON CONFLICT DO NOTHING RETURNING ...` plus digest comparison (`202` accepted, `200` identical replay, `409` conflict).
-5. **At-Least-Once Outbox with Leases & Crash Recovery:** `PostgresOutboxRepository` claims due `pending`/`retrying` rows and expired `processing` leases (`locked_until <= now_utc`) via `FOR UPDATE SKIP LOCKED`, issuing a per-claim UUID `lease_token`. `mark_completed` and `mark_retry_or_dead_letter` require `status == 'processing'` and matching `lease_token` (`OutboxLeaseLostError` for stale workers), persist sanitized `last_error_code`, and quarantine exhausted events to `dead_letter`. Exactly-once processing is **not** claimed; Phase 2 audit persistence will enforce `UNIQUE(ingestion_event_id)` for effective-once audit creation.
+## 2. Approach and Use Case
 
----
+SentinelVoice uses a **deterministic-first safety architecture**. In a voice workflow (e.g., balance query or account transfer), synthetic events (`conversation.started`, `conversation.turn`, `conversation.completed`, `conversation.escalated`) enter via `POST /v1/events`. Ingress enforces Bearer auth, bounded streaming payload reads, strict JSON validation, Unicode `NFC` normalization (`DeterministicEventNormalizer`), and canonical SHA-256 digesting, then atomically commits `ingestion_events`, `outbox_events`, and `INGESTION_ACCEPTED` audit rows in one `PostgresUnitOfWork` transaction. Background `OutboxWorker` tasks claim leased rows, run the deterministic policy engine and `INV-A`–`INV-G` checks (`ConversationStateService`), apply optimistic CAS transitions, persist idempotent receipts, and append hash-chained audit records.
 
-## Verification Scope & PostgreSQL Requirement
+## 3. UI / Interface
 
-- **Test Suite:** 53 tests across `unit`, `invariant`, `adversarial`, `integration`, and `concurrency` suites. The 12 database-backed integration and concurrency tests require an accessible PostgreSQL instance (`SENTINELVOICE_TEST_DATABASE_URL`) or Docker (`make test-pg`); without that variable set, those 12 tests skip cleanly while all 41 non-DB tests execute (`0` warnings after replacing `TestClient` with `httpx.AsyncClient` + `ASGITransport` and real FastAPI lifespan).
-- **Static Quality Gates:** `ruff check`, `ruff format --check`, and strict `mypy` pass across all source, test, and migration files.
-- **Deferred to Phase 2:** Outbox worker dispatcher loop, deterministic policy ruleset, conversation state-machine invariant execution, audit record tables/persistence, and 100k/day Locust simulation.
+The verified deliverable is a **headless HTTP/JSON backend API (`POST /v1/events`, `/healthz`, `/readyz`), worker/CLI platform, and reproducible one-command demo ([demo.ps1](scripts/demo.ps1) / [demo.py](src/sentinelvoice/demo.py))**. Using FastAPI lifespan and `ASGITransport`, the demo executes live Bearer-authenticated ingestion (`202`), replay (`200`), background `OutboxWorker` drain, receipt/state/audit assertions, and `verify_chain()`. No frontend UI, public audit endpoint, or telephony interface is implemented.
 
----
+## 4. Architecture, Domain and Technical Design
 
-## AI Assistance Audit Log
+SentinelVoice is a modular monolith built on Python `3.12.7`, FastAPI `0.135.1`, Pydantic v2 `2.13.4`, SQLAlchemy `2.0.34` AsyncIO, `asyncpg 0.30.0`, PostgreSQL (`18.6` locally; Alembic `0001`–`0005`), and immutable domain contracts (`Protocol` boundaries). `SemanticSafetyEvaluatorProtocol` is strictly an advisory timeout-bounded interface (`llm_evaluator_enabled=false` by default) that cannot override deterministic rules or invariants. Under [ADR 0003](docs/adr/0003-audit-hash-chain.md), `AuditSanitizer` applies key/schema-based data minimization and rejects control/`Cf` BiDi characters before SHA-256 `canonical_payload_digest` and `record_hash` chaining.
 
-| Date | Stage | Flaw Diagnosed & Fixed |
-|---|---|---|
-| 2026-12-04 | Phase 0 | **Flaw:** Initial `requirements.lock` from Windows `pip freeze` included Windows-only `pywin32` and local editable paths that fail Linux Docker builds. **Diagnosis & Fix:** Separated Linux-compatible transitive runtime pins into `requirements-runtime.lock` and pointed `Dockerfile` to it. |
-| 2026-12-04 | Phase 1 | **Flaw:** Async pytest fixtures called synchronous Alembic `command.upgrade`/`downgrade` while `alembic/env.py` ran `asyncio.run(...)`, raising `RuntimeError: asyncio.run() cannot be called from a running event loop`. **Diagnosis & Fix:** Added `config.attributes.get("connection")` support in `alembic/env.py` and executed test fixture migrations via `await asyncio.to_thread(...)` with explicit engine disposal. |
-| 2026-12-04 | Stage 2 | **Flaw:** Passing `"ck_outbox_events_..."` into `op.create_check_constraint` / `op.drop_constraint` caused SQLAlchemy's `MetaData` naming convention (`ck_%(table_name)s_%(constraint_name)s`) to double-prefix names (`ck_outbox_events_ck_outbox_events_...`). **Diagnosis & Fix:** Caught via `alembic upgrade/downgrade --sql` inspection before running against DB; stripped the redundant `ck_<table>_` prefix in migration `0002` so DDL constraint names match ORM metadata identically. |
+## 5. Invariants, Concurrency and Edge Conditions
+
+Policy evaluation is **default-deny** (`BLOCK` unmatched, precedence `BLOCK > ESCALATE > REQUIRE_CONFIRMATION > ALLOW`) and **fail-closed** (`INDETERMINATE_FAIL_CLOSED`, blocking writes if `AuditTrailService` or `UnitOfWork` is missing). `ConversationInvariantValidator` enforces:
+- **INV-A:** Trusted `caller_verified=True` for sensitive actions.
+- **INV-B:** Mandatory `disclosure_provided=True` for operational actions.
+- **INV-C:** Trusted `explicit_confirmation` scoped to `confirmed_action_id` or `confirmed_turn_index` for state-changing actions, never persisted across turns.
+- **INV-D:** Normal agent actions blocked during escalation/handoff.
+- **INV-E:** Terminal states (`completed`/`aborted`) deny transitions.
+- **INV-F:** Monotonic contiguous `turn_index` ordering.
+- **INV-G:** Optimistic `state_version` compare-and-swap (CAS).
+
+Untrusted metadata never sets security flags. Delivery is **at-least-once** (not exactly-once): `(source_system, idempotency_key)` deduplicates ingestion (`202`/`200`/`409`), `FOR UPDATE SKIP LOCKED` + `lease_token` fencing guards outbox claims, `OutboxProcessingReceiptORM` deduplicates handler side effects, and `verify_chain()` verifies hash links in 500-record pages.
+
+## 6. Benchmarks and Environment Assumptions
+
+- **Verified Tests (PostgreSQL enabled):** `161 passed, 0 failed, 0 skipped` (`69.70s`); `.\scripts\demo.ps1` passed (`exit code 0`, `13.11s`).
+- **Test Environment:** Windows 10 Pro build `19045`, Python `3.12.7`, PostgreSQL `18.6` (`sentinelvoice_test`), Intel Core i5-6300U (`2` cores / `4` logical CPUs), `~7.88 GiB` RAM.
+- **CPU-Only / In-Memory ([benchmark report](docs/benchmarks/r4-performance-benchmark.md)):** Pipeline throughput `482.51 ops/s` (`p50 1.838 ms`) at concurrency `1`; paginated `verify_chain()` across `5,000` preloaded records in `2484.715 ms` (`14.96 KiB` incremental `tracemalloc`, `97.36 MiB` RSS).
+- **Live PostgreSQL (`ASGITransport`, distinct from CPU-only):** Isolated `POST /v1/events` achieved `28.00 ops/s` (`p50 34.915 ms`) at `c=1` and `21.13 ops/s` (`p50 848.314 ms`, `p99 3550.284 ms`) at `c=25`; audit append `53.47 ops/s` (`c=1`) to `32.18 ops/s` (`c=25`); DB `verify_chain()` `285.213 ms` (`500` records) and `1478.684 ms` (`2,500` records); `OutboxWorker` `6.13–9.13 events/s` (`Default 8`: `7.99`); mixed ingestion+worker `6.99–10.91 ops/s` (`p95 6937.276 ms` at `c=25`); 25-racer CAS probe produced `1` win and `24` `StateVersionConflictError` rejections.
+
+Measurements reflect synthetic single-laptop workloads, **not** production SLAs or proof of `100,000` calls/day capacity.
+
+## 7. Tradeoffs and Scaling Limits
+
+Every write transaction locks the single `audit_chain_head` row (`FOR UPDATE`), serializing commits across ingress and workers and driving tail latency (`p95`/`p99`) under contention. Multi-node horizontal scaling, sustained soak tests, Docker build/run (`docker` unavailable locally), headless Locust TCP runs, public audit endpoints, and live LLM evaluation remain unverified or future work.
+
+## 8. AI Assistance Audit Log
+
+| Stage | Genuine Flaw Diagnosed & Fixed |
+|---|---|
+| Phase 0 / Stage 2 | Windows `pip freeze` broke Linux Docker builds (`requirements-runtime.lock` split); Alembic naming conventions double-prefixed `ck_<table>_` until checked via `--sql`. |
+| R4 Step 1B | Persistent `explicit_confirmation=True` could authorize later sensitive actions; fixed by scoping confirmation via `confirmed_action_id`/`confirmed_turn_index` and atomically consuming it (`stored_explicit_confirmation = False`). |
+| R4 Step 2 | [run_benchmark.py](tests/performance/run_benchmark.py) ran synchronous Alembic `upgrade()` inside an active `asyncio.run()` loop (`RuntimeError`); fixed via `await asyncio.to_thread(...)` and credential-redacted diagnostics. |

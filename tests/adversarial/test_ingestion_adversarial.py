@@ -3,16 +3,68 @@
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sentinelvoice.audit import (
+    GENESIS_HASH,
+    AuditActorType,
+    AuditEntryInput,
+    AuditWriteResult,
+    DurableAuditRecord,
+)
 from sentinelvoice.config.settings import Settings
 from sentinelvoice.domain.errors import DatabaseUnavailableError, IdempotencyConflictError
 from sentinelvoice.domain.models import EventStatus, NormalizedConversationEvent
 from sentinelvoice.ingestion.interfaces import IngestionReceipt
+from sentinelvoice.ingestion.service import EventIngestionService
 from sentinelvoice.main import create_app
+from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
+
+
+class _AdversarialAuditStub:
+    async def record_event(
+        self, entry: AuditEntryInput, *, session: object | None = None
+    ) -> AuditWriteResult:
+        _ = session
+        ts = datetime(2026, 12, 4, 5, 0, 0, tzinfo=UTC)
+        return AuditWriteResult(
+            record=DurableAuditRecord(
+                audit_id=entry.event_id,
+                chain_sequence=1,
+                event_id=entry.event_id,
+                conversation_id=entry.conversation_id,
+                event_type=entry.event_type,
+                actor_type=AuditActorType.EXTERNAL_SYSTEM,
+                actor_reference="adv-stub",
+                reason_code=entry.reason_code,
+                structured_evidence={},
+                occurred_at=ts,
+                recorded_at=ts,
+                correlation_id="corr",
+                idempotency_key=entry.idempotency_key,
+                canonical_payload_digest="a" * 64,
+                previous_hash=GENESIS_HASH,
+                record_hash="b" * 64,
+            ),
+            deduplicated=False,
+        )
+
+    async def get_conversation_audit_trail(self, conversation_id: str) -> tuple[object, ...]:
+        _ = conversation_id
+        return ()
+
+    async def get_correlation_audit_trail(self, correlation_id: str) -> tuple[object, ...]:
+        _ = correlation_id
+        return ()
+
+    async def verify_chain(
+        self, *, from_sequence: int | None = None, limit: int | None = None
+    ) -> object:
+        raise NotImplementedError
 
 
 class _AdversarialRepoStub:
@@ -30,7 +82,9 @@ class _AdversarialRepoStub:
         *,
         event: NormalizedConversationEvent,
         outbox_id: UUID,
+        session: object | None = None,
     ) -> IngestionReceipt:
+        _ = session
         if self._fail_db:
             raise DatabaseUnavailableError()
         key = (event.source_system, event.idempotency_key)
@@ -79,16 +133,36 @@ def _valid_payload() -> dict[str, object]:
     }
 
 
+class _TestInMemoryUoW:
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[object]:
+        yield None
+
+
 @asynccontextmanager
 async def _asgi_client(settings: Settings, *, fail_db: bool = False) -> AsyncIterator[AsyncClient]:
     """Create AsyncClient wired to real FastAPI lifespan and ASGITransport."""
+    repo = _AdversarialRepoStub(fail_db=fail_db)
     app = create_app(
         settings=settings,
-        ingestion_repository=_AdversarialRepoStub(fail_db=fail_db),
+        ingestion_repository=repo,
+        ingestion_service=EventIngestionService(
+            normalizer=DeterministicEventNormalizer(),
+            repository=repo,
+            max_transcript_turns=settings.max_transcript_turns,
+            audit_service=_AdversarialAuditStub(),  # type: ignore[arg-type]
+            unit_of_work=_TestInMemoryUoW(),  # type: ignore[arg-type]
+        ),
     )
     async with app.router.lifespan_context(app):
+        token = settings.api_bearer_token.get_secret_value() if settings.api_bearer_token else ""
+        default_headers = {"Authorization": f"Bearer {token}"} if token else {}
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers=default_headers,
+        ) as client:
             yield client
 
 
@@ -357,12 +431,21 @@ async def test_chunked_streaming_payload_aborts_before_full_buffering(
             else:
                 yield b"a" * 256
 
+    token = (
+        small_settings.api_bearer_token.get_secret_value()
+        if small_settings.api_bearer_token
+        else ""
+    )
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             resp = await client.post(
                 "/v1/events",
-                headers={"X-Idempotency-Key": "chunked-over-1", "Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Idempotency-Key": "chunked-over-1",
+                    "Content-Type": "application/json",
+                },
                 content=_chunked_stream(),
             )
 

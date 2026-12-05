@@ -3,9 +3,9 @@
 **Deterministic-first AI Voice Agent Safety & Invariant Verification Platform**  
 *Yubi Engineering Campus Challenge — Problem 4*
 
-> **Current Stage:** Phase 2, Stage 6 (Hardened Ingestion, Async Outbox Worker with Leases & Receipts, Deterministic Safety Policy Engine, and Conversation State-Machine Invariants `INV-A`–`INV-G` with PostgreSQL Optimistic Concurrency; Alembic Migrations `0001`–`0004`).
+> **Current Stage:** Phase 2, Stage 7 + R4 Hardening & PostgreSQL Benchmarking + Phase 11 One-Command Demo (Hardened Ingestion, Async Outbox Worker with Leases & Receipts, Deterministic Safety Policy Engine, Conversation State-Machine Invariants `INV-A`–`INV-G`, Tamper-Evident Hash-Chained Audit Persistence via Alembic `0001`–`0005`, R4 Security/Verification Hardening, Verified CPU + PostgreSQL Performance Benchmarks, and Reproducible `.\scripts\demo.ps1` Demo; `161` tests passing locally with PostgreSQL configured).
 >
-> Persistent audit-record assembly (`audit_records`), LLM semantic evaluation, and 100k/day Locust simulation remain scheduled for subsequent stages.
+> Optional LLM semantic evaluation (`SemanticSafetyEvaluatorProtocol` / disabled by default), public/secured audit query endpoints, Docker execution, multi-node horizontal scaling, and `100,000-calls/day` production soak testing have not been verified; production-scale capacity has not been verified.
 
 ---
 
@@ -30,6 +30,25 @@
 ---
 
 ## Quickstart
+
+### Prerequisites (Windows)
+
+- Windows 10/11 with PowerShell and Python `3.12.7` in `.\.venv\`
+- Local PostgreSQL (`16` or `18.6`) running on `localhost:5432` with an initialized database
+- Database configuration via `$env:SENTINELVOICE_DATABASE_URL` or `.env` (copied from [`.env.example`](.env.example); never commit real passwords):
+
+```powershell
+$env:SENTINELVOICE_DATABASE_URL = "postgresql+asyncpg://<user>:<password>@127.0.0.1:5432/<database>"
+# Optional: if SENTINELVOICE_API_BEARER_TOKEN is unset, demo.py generates an ephemeral token in memory
+```
+
+### Reproducible One-Command Demo
+
+Runs environment checks, DB connectivity probe (`SELECT 1`), safe `alembic upgrade head`, real FastAPI lifespan + `ASGITransport` ingestion (`202`), idempotent replay (`200`), background `OutboxWorker` drain (`completed`), processing receipt check, conversation activation (`active`, `state_version=2`), audit persistence, and hash-chain verification:
+
+```powershell
+.\scripts\demo.ps1
+```
 
 ### Local Verification (Python 3.12 `.venv`)
 
@@ -64,6 +83,8 @@ make run
 - [Architecture Specification](docs/architecture.md)
 - [Requirements & Core Invariants](docs/requirements.md)
 - [Threat Model & Security Controls](docs/threat-model.md)
+- [Performance Benchmark Report (R4 Step 2)](docs/benchmarks/r4-performance-benchmark.md)
 - [ADR 0001: Modular Monolith & Scaling](docs/adr/0001-architecture.md)
 - [ADR 0002: Deterministic-First Safety Evaluation](docs/adr/0002-safety-evaluation.md)
+- [ADR 0003: Tamper-Evident Audit Hash Chain](docs/adr/0003-audit-hash-chain.md)
 - [Submission Notes](SUBMISSION.md)

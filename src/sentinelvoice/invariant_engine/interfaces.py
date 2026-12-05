@@ -1,6 +1,8 @@
 """Contracts for Module 7: Invariant Verification Engine."""
 
-from typing import Protocol
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol
 
 from sentinelvoice.domain.models import InvariantResult, NormalizedConversationEvent
 from sentinelvoice.invariant_engine.models import (
@@ -9,6 +11,9 @@ from sentinelvoice.invariant_engine.models import (
     ConversationTransitionOutcome,
     ConversationTransitionRequest,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class InvariantVerificationEngineProtocol(Protocol):
@@ -25,11 +30,18 @@ class ConversationStateServiceProtocol(Protocol):
     async def process_transition(
         self,
         request: ConversationTransitionRequest,
+        *,
+        session: AsyncSession | None = None,
     ) -> ConversationTransitionOutcome:
         """Validate invariants/policy and persist atomic transition + audit history."""
         ...
 
-    async def get_conversation(self, conversation_id: str) -> ConversationAggregate | None:
+    async def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        session: AsyncSession | None = None,
+    ) -> ConversationAggregate | None:
         """Retrieve current ConversationAggregate from authoritative storage."""
         ...
 

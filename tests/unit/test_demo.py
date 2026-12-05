@@ -1,0 +1,360 @@
+"""Unit tests for the reproducible SentinelVoice demo module and CLI safety controls."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+
+import sentinelvoice.demo as demo_module
+from sentinelvoice.audit.models import AuditChainVerificationReport, AuditEventCategory
+from sentinelvoice.config.settings import Settings
+from sentinelvoice.demo import (
+    DemoConfigurationError,
+    DemoExecutionError,
+    DemoResult,
+    format_demo_report,
+    main,
+    redact_database_url,
+    resolve_demo_config,
+    run_demo,
+    sanitize_secrets,
+    wait_for_outbox_completion,
+)
+from sentinelvoice.domain.models import EventStatus, EventType, OutboxStatus
+from sentinelvoice.ingestion.interfaces import IngestionReceipt
+from sentinelvoice.invariant_engine.models import ConversationState
+from sentinelvoice.persistence.models import (
+    AuditRecordORM,
+    ConversationORM,
+    OutboxEventORM,
+    OutboxProcessingReceiptORM,
+)
+
+
+@pytest.mark.unit
+def test_resolve_demo_config_requires_explicit_database_url_and_never_uses_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Demo config must fail closed if SENTINELVOICE_DATABASE_URL is absent."""
+    monkeypatch.delenv("SENTINELVOICE_DATABASE_URL", raising=False)
+    monkeypatch.delenv("SENTINELVOICE_API_BEARER_TOKEN", raising=False)
+    missing_env = tmp_path / ".env"
+
+    with pytest.raises(DemoConfigurationError, match="SENTINELVOICE_DATABASE_URL"):
+        resolve_demo_config(dotenv_path=missing_env)
+
+    # Empty or invalid-scheme URL in .env also fails clearly
+    missing_env.write_text("SENTINELVOICE_DATABASE_URL=sqlite:///./bad.db\n", encoding="utf-8")
+    with pytest.raises(DemoConfigurationError, match="postgresql\\+asyncpg://"):
+        resolve_demo_config(dotenv_path=missing_env)
+
+
+@pytest.mark.unit
+def test_resolve_demo_config_generates_ephemeral_token_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing API token triggers ephemeral in-memory secret that never appears in output."""
+    monkeypatch.delenv("SENTINELVOICE_DATABASE_URL", raising=False)
+    monkeypatch.delenv("SENTINELVOICE_API_BEARER_TOKEN", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        'SENTINELVOICE_DATABASE_URL="postgresql+asyncpg://demo_user:TopSecretPass99@db.host:5432/sv_demo"\n',
+        encoding="utf-8",
+    )
+
+    cfg = resolve_demo_config(dotenv_path=dotenv)
+    assert cfg.using_ephemeral_token is True
+    assert len(cfg.bearer_token) >= 32
+    assert cfg.database_url.endswith("/sv_demo")
+
+    redacted = redact_database_url(cfg.database_url)
+    assert redacted == "postgresql+asyncpg://<redacted>@db.host:5432/sv_demo"
+    assert "TopSecretPass99" not in redacted
+    assert "demo_user" not in redacted
+
+    scrubbed = sanitize_secrets(
+        f"Error connecting to {cfg.database_url} with token {cfg.bearer_token}",
+        secrets_to_mask=(cfg.bearer_token, "TopSecretPass99", "demo_user"),
+    )
+    assert "TopSecretPass99" not in scrubbed
+    assert cfg.bearer_token not in scrubbed
+
+    sample = DemoResult(
+        conversation_id="demo-conv-1",
+        event_id=str(uuid4()),
+        outbox_event_id=str(uuid4()),
+        redacted_database_url=redacted,
+        using_ephemeral_token=True,
+        api_ingestion_passed=True,
+        idempotency_replay_passed=True,
+        outbox_worker_passed=True,
+        processing_receipt_passed=True,
+        conversation_state_passed=True,
+        audit_persistence_passed=True,
+        audit_verification_passed=True,
+        outbox_status="completed",
+        receipt_count=1,
+        conversation_state="active",
+        conversation_version=2,
+        audit_records_for_conversation=3,
+        verified_chain_records=3,
+        runtime_seconds=0.42,
+    )
+    rendered = format_demo_report(sample)
+    assert "TopSecretPass99" not in rendered
+    assert cfg.bearer_token not in rendered
+    assert "API ingestion: PASS" in rendered
+    assert "Audit verification: PASS" in rendered
+
+    monkeypatch.setattr(
+        demo_module,
+        "resolve_demo_config",
+        lambda **kwargs: (_ for _ in ()).throw(DemoConfigurationError("missing url")),
+    )
+    assert main(["--check-config"]) == 2
+    _ = capsys.readouterr()
+
+
+@pytest.mark.unit
+async def test_wait_for_outbox_completion_handles_timeout_dead_letter_and_fatal_worker() -> None:
+    """Outbox polling fails fast on fatal worker/dead-letter and times out deterministically."""
+    ingestion_id = uuid4()
+
+    class _FakeScalarResult:
+        def __init__(self, row: object | None) -> None:
+            self._row = row
+
+        def scalar_one_or_none(self) -> object | None:
+            return self._row
+
+    class _FakeSession:
+        def __init__(self, row: object | None) -> None:
+            self._row = row
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, _stmt: object) -> _FakeScalarResult:
+            return _FakeScalarResult(self._row)
+
+    # 1. Worker fatal error
+    with pytest.raises(DemoExecutionError, match="fatal"):
+        await wait_for_outbox_completion(
+            session_factory=lambda: _FakeSession(None),  # type: ignore[arg-type]
+            ingestion_event_id=ingestion_id,
+            worker=SimpleNamespace(fatal_error="DatabaseUnavailableError", is_running=False),
+            timeout_seconds=1.0,
+        )
+
+    # 2. Dead-lettered outbox row
+    dl_row = SimpleNamespace(status=OutboxStatus.DEAD_LETTER.value, last_error_code="BAD_PAYLOAD")
+    with pytest.raises(DemoExecutionError, match="dead_letter"):
+        await wait_for_outbox_completion(
+            session_factory=lambda: _FakeSession(dl_row),  # type: ignore[arg-type]
+            ingestion_event_id=ingestion_id,
+            worker=SimpleNamespace(fatal_error=None, is_running=True),
+            timeout_seconds=1.0,
+        )
+
+    # 3. Worker stopped prematurely
+    pending_row = SimpleNamespace(status=OutboxStatus.PENDING.value, last_error_code=None)
+    with pytest.raises(DemoExecutionError, match="stopped before completing"):
+        await wait_for_outbox_completion(
+            session_factory=lambda: _FakeSession(pending_row),  # type: ignore[arg-type]
+            ingestion_event_id=ingestion_id,
+            worker=SimpleNamespace(fatal_error=None, is_running=False),
+            timeout_seconds=1.0,
+        )
+
+    # 4. Bounded timeout when row stays pending
+    with pytest.raises(TimeoutError, match="Timed out"):
+        await wait_for_outbox_completion(
+            session_factory=lambda: _FakeSession(pending_row),  # type: ignore[arg-type]
+            ingestion_event_id=ingestion_id,
+            worker=SimpleNamespace(fatal_error=None, is_running=True),
+            timeout_seconds=0.05,
+            poll_interval_seconds=0.01,
+        )
+
+
+@pytest.mark.unit
+async def test_run_demo_exercises_full_flow_and_cleans_up_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """run_demo verifies HTTP 202/200, outbox, receipt, state, audits, verification & shutdown."""
+    monkeypatch.delenv("SENTINELVOICE_DATABASE_URL", raising=False)
+    monkeypatch.delenv("SENTINELVOICE_API_BEARER_TOKEN", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "SENTINELVOICE_DATABASE_URL=postgresql+asyncpg://user:pass_val@localhost:5432/sv_unit\n",
+        encoding="utf-8",
+    )
+    cfg = resolve_demo_config(dotenv_path=dotenv, worker_timeout_seconds=2.0)
+
+    state_store: dict[str, Any] = {
+        "events": {},
+        "outbox": None,
+        "receipts": [],
+        "conv": None,
+        "audits": [],
+    }
+
+    class _FakeWorker:
+        def __init__(self) -> None:
+            self.is_running = True
+            self.fatal_error: str | None = None
+
+    class _FakeResult:
+        def __init__(self, *, single: Any = None, rows: list[Any] | None = None) -> None:
+            self._single = single
+            self._rows = rows or []
+
+        def scalar_one_or_none(self) -> Any:
+            return self._single
+
+        def scalars(self) -> _FakeResult:
+            return self
+
+        def all(self) -> list[Any]:
+            return list(self._rows)
+
+    class _FakeSession:
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> _FakeResult:
+            sql_text = str(stmt)
+            if OutboxEventORM.__tablename__ in sql_text:
+                return _FakeResult(single=state_store["outbox"])
+            if OutboxProcessingReceiptORM.__tablename__ in sql_text:
+                return _FakeResult(rows=state_store["receipts"])
+            if ConversationORM.__tablename__ in sql_text:
+                return _FakeResult(single=state_store["conv"])
+            if AuditRecordORM.__tablename__ in sql_text:
+                return _FakeResult(rows=state_store["audits"])
+            raise AssertionError(f"Unexpected query: {sql_text}")
+
+    class _FakeIngestionService:
+        async def ingest(self, *, idempotency_key: str, payload: Any) -> IngestionReceipt:
+            now = datetime.now(UTC)
+            existing = state_store["events"].get(idempotency_key)
+            if existing is not None:
+                return IngestionReceipt(
+                    event_id=existing["event_id"],
+                    outbox_event_id=existing["outbox_id"],
+                    conversation_id=payload.conversation_id,
+                    event_type=EventType.CONVERSATION_STARTED,
+                    payload_digest="a" * 64,
+                    status=EventStatus.PENDING,
+                    received_at=now,
+                    deduplicated=True,
+                )
+            event_id = uuid4()
+            outbox_id = uuid4()
+            state_store["events"][idempotency_key] = {
+                "event_id": event_id,
+                "outbox_id": outbox_id,
+            }
+            # Simulate background OutboxWorker finishing asynchronously before poll completes
+            state_store["outbox"] = SimpleNamespace(
+                id=outbox_id,
+                ingestion_event_id=event_id,
+                status=OutboxStatus.COMPLETED.value,
+                last_error_code=None,
+                processed_at=now,
+            )
+            state_store["receipts"] = [
+                SimpleNamespace(ingestion_event_id=event_id, outbox_event_id=outbox_id)
+            ]
+            state_store["conv"] = SimpleNamespace(
+                conversation_id=payload.conversation_id,
+                current_state=ConversationState.ACTIVE.value,
+                state_version=2,
+            )
+            state_store["audits"] = [
+                SimpleNamespace(event_type=AuditEventCategory.INGESTION_ACCEPTED.value),
+                SimpleNamespace(event_type=AuditEventCategory.CONVERSATION_STATE_CHANGED.value),
+                SimpleNamespace(event_type=AuditEventCategory.CONVERSATION_STATE_CHANGED.value),
+            ]
+            return IngestionReceipt(
+                event_id=event_id,
+                outbox_event_id=outbox_id,
+                conversation_id=payload.conversation_id,
+                event_type=EventType.CONVERSATION_STARTED,
+                payload_digest="a" * 64,
+                status=EventStatus.PENDING,
+                received_at=now,
+                deduplicated=False,
+            )
+
+    class _FakeAuditService:
+        async def verify_chain(self) -> AuditChainVerificationReport:
+            now = datetime.now(UTC)
+            return AuditChainVerificationReport(
+                valid=True,
+                checked_records=3,
+                start_sequence=1,
+                end_sequence=3,
+                expected_anchor_hash="0" * 64,
+                latest_hash="b" * 64,
+                first_invalid=None,
+                verified_at=now,
+            )
+
+    def _build_stub_app(settings: Settings) -> FastAPI:
+        worker = _FakeWorker()
+
+        @asynccontextmanager
+        async def _lifespan(app_inst: FastAPI) -> AsyncIterator[None]:
+            app_inst.state.outbox_worker = worker
+            app_inst.state.session_factory = lambda: _FakeSession()
+            app_inst.state.audit_service = _FakeAuditService()
+            app_inst.state.db_engine = object()
+            app_inst.state.ingestion_service = _FakeIngestionService()
+            try:
+                yield
+            finally:
+                worker.is_running = False
+                app_inst.state.db_engine = None
+                app_inst.state.outbox_worker = None
+
+        from sentinelvoice.api.routes import router as system_router
+        from sentinelvoice.main import create_app as real_create_app
+
+        _ = system_router, real_create_app
+        stub_app = FastAPI(lifespan=_lifespan)
+        stub_app.state.settings = settings
+        stub_app.include_router(system_router)
+        return stub_app
+
+    result = await run_demo(cfg, app_builder=_build_stub_app, poll_interval_seconds=0.01)
+    assert result.exit_code == 0
+    assert result.api_ingestion_passed is True
+    assert result.idempotency_replay_passed is True
+    assert result.outbox_worker_passed is True
+    assert result.processing_receipt_passed is True
+    assert result.conversation_state_passed is True
+    assert result.audit_persistence_passed is True
+    assert result.audit_verification_passed is True
+    assert result.conversation_state == "active"
+    assert result.conversation_version == 2
+    assert result.audit_records_for_conversation == 3
+    assert result.verified_chain_records == 3

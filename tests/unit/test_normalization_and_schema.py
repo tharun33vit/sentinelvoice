@@ -241,7 +241,9 @@ class _InMemoryIngestionRepo:
         *,
         event: NormalizedConversationEvent,
         outbox_id: UUID,
+        session: object | None = None,
     ) -> IngestionReceipt:
+        _ = session
         key = (event.source_system, event.idempotency_key)
         if key in self._store:
             existing, existing_outbox_id = self._store[key]
@@ -273,10 +275,68 @@ class _InMemoryIngestionRepo:
 @pytest.mark.unit
 async def test_ingestion_service_unit_idempotency_and_bounds() -> None:
     """Service enforces missing key, turn limit, idempotent replay, and 409 conflict."""
+    from datetime import UTC, datetime
+
+    from sentinelvoice.audit import (
+        GENESIS_HASH,
+        AuditActorType,
+        AuditEntryInput,
+        AuditWriteResult,
+        DurableAuditRecord,
+    )
+
+    class _NoOpAuditService:
+        async def record_event(
+            self, entry: AuditEntryInput, *, session: object | None = None
+        ) -> AuditWriteResult:
+            _ = session
+            now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
+            rec = DurableAuditRecord(
+                audit_id=entry.event_id,
+                chain_sequence=1,
+                event_id=entry.event_id,
+                conversation_id=entry.conversation_id,
+                event_type=entry.event_type,
+                actor_type=AuditActorType.EXTERNAL_SYSTEM,
+                actor_reference="stub",
+                reason_code=entry.reason_code,
+                structured_evidence={},
+                occurred_at=now,
+                recorded_at=now,
+                correlation_id="corr",
+                idempotency_key=entry.idempotency_key,
+                canonical_payload_digest="a" * 64,
+                previous_hash=GENESIS_HASH,
+                record_hash="b" * 64,
+            )
+            return AuditWriteResult(record=rec, deduplicated=False)
+
+        async def get_conversation_audit_trail(self, conversation_id: str) -> tuple[object, ...]:
+            _ = conversation_id
+            return ()
+
+        async def get_correlation_audit_trail(self, correlation_id: str) -> tuple[object, ...]:
+            _ = correlation_id
+            return ()
+
+        async def verify_chain(
+            self, *, from_sequence: int | None = None, limit: int | None = None
+        ) -> object:
+            raise NotImplementedError
+
+    from contextlib import asynccontextmanager
+
+    class _TestInMemoryUoW:
+        @asynccontextmanager
+        async def transaction(self) -> object:
+            yield None
+
     service = EventIngestionService(
         normalizer=DeterministicEventNormalizer(),
         repository=_InMemoryIngestionRepo(),
         max_transcript_turns=2,
+        audit_service=_NoOpAuditService(),  # type: ignore[arg-type]
+        unit_of_work=_TestInMemoryUoW(),  # type: ignore[arg-type]
     )
     payload = RawConversationPayload.model_validate(_sample_raw_dict())
 

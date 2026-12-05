@@ -1,4 +1,6 @@
-"""FastAPI application entry point and Phase 1 dependency wiring."""
+"""FastAPI application entry point and production runtime dependency wiring."""
+
+from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
@@ -12,6 +14,7 @@ from sentinelvoice import __version__
 from sentinelvoice.api.routes import router as system_router
 from sentinelvoice.config.settings import Settings, get_settings
 from sentinelvoice.domain.errors import (
+    AuthenticationError,
     IdempotencyConflictError,
     MalformedJsonError,
     MissingIdempotencyKeyError,
@@ -21,12 +24,57 @@ from sentinelvoice.domain.errors import (
     TransientProcessingError,
 )
 from sentinelvoice.ingestion.interfaces import EventIngestionProtocol
-from sentinelvoice.ingestion.service import EventIngestionService
-from sentinelvoice.normalization.normalizer import DeterministicEventNormalizer
 from sentinelvoice.observability.logging import configure_logging
-from sentinelvoice.persistence.engine import build_async_engine, build_session_factory
 from sentinelvoice.persistence.interfaces import IngestionRepositoryProtocol
-from sentinelvoice.persistence.repositories import PostgresIngestionRepository
+from sentinelvoice.runtime import (
+    RuntimeBuilder,
+    RuntimeContainer,
+    build_and_start_runtime_container,
+    shutdown_runtime_container,
+)
+
+
+def _bind_runtime_container(app: FastAPI, container: RuntimeContainer) -> None:
+    """Expose composed runtime container services cleanly on app.state."""
+    app.state.runtime_container = container
+    app.state.db_engine = container.db_engine
+    app.state.session_factory = container.session_factory
+    app.state.unit_of_work = container.unit_of_work
+    app.state.ingestion_repository = container.ingestion_repository
+    app.state.outbox_repository = container.outbox_repository
+    app.state.receipt_repository = container.receipt_repository
+    app.state.conversation_repository = container.conversation_repository
+    app.state.audit_repository = container.audit_repository
+    app.state.audit_service = container.audit_service
+    app.state.policy_registry = container.policy_registry
+    app.state.policy_evaluator = container.policy_evaluator
+    app.state.ingestion_service = container.ingestion_service
+    app.state.conversation_service = container.conversation_service
+    app.state.outbox_handler = container.outbox_handler
+    app.state.outbox_worker = container.outbox_worker
+    app.state.metrics = container.metrics
+
+
+def _clear_runtime_bindings(app: FastAPI, *, clear_ingestion: bool) -> None:
+    """Clear runtime container references during shutdown."""
+    app.state.runtime_container = None
+    app.state.db_engine = None
+    app.state.session_factory = None
+    app.state.unit_of_work = None
+    app.state.outbox_repository = None
+    app.state.receipt_repository = None
+    app.state.conversation_repository = None
+    app.state.audit_repository = None
+    app.state.audit_service = None
+    app.state.policy_registry = None
+    app.state.policy_evaluator = None
+    app.state.conversation_service = None
+    app.state.outbox_handler = None
+    app.state.outbox_worker = None
+    app.state.metrics = None
+    if clear_ingestion:
+        app.state.ingestion_repository = None
+        app.state.ingestion_service = None
 
 
 @asynccontextmanager
@@ -39,11 +87,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.env,
         settings.active_policy_version,
     )
-    yield
-    engine: AsyncEngine | None = getattr(app.state, "db_engine", None)
-    if engine is not None:
-        await engine.dispose()
-    logger.info("sentinelvoice_stopped env=%s", settings.env)
+
+    runtime_managed: bool = bool(getattr(app.state, "runtime_managed", False))
+    if runtime_managed:
+        custom_builder: RuntimeBuilder | None = getattr(app.state, "runtime_builder", None)
+        container = await build_and_start_runtime_container(
+            settings,
+            custom_builder=custom_builder,
+        )
+        _bind_runtime_container(app, container)
+        logger.info(
+            "sentinelvoice_runtime_ready env=%s worker_enabled=%s worker_running=%s",
+            settings.env,
+            settings.outbox_worker_enabled,
+            container.outbox_worker.is_running,
+        )
+
+    try:
+        yield
+    finally:
+        active_container: RuntimeContainer | None = getattr(app.state, "runtime_container", None)
+        if active_container is not None:
+            try:
+                await shutdown_runtime_container(active_container, logger=logger)
+            finally:
+                _clear_runtime_bindings(app, clear_ingestion=runtime_managed)
+        else:
+            engine: AsyncEngine | None = getattr(app.state, "db_engine", None)
+            if engine is not None:
+                await engine.dispose()
+                app.state.db_engine = None
+        logger.info("sentinelvoice_stopped env=%s", settings.env)
 
 
 def create_app(
@@ -51,8 +125,9 @@ def create_app(
     *,
     ingestion_repository: IngestionRepositoryProtocol | None = None,
     ingestion_service: EventIngestionProtocol | None = None,
+    runtime_builder: RuntimeBuilder | None = None,
 ) -> FastAPI:
-    """Construct and wire the modular SentinelVoice FastAPI application."""
+    """Construct and wire the SentinelVoice FastAPI application."""
     resolved_settings = settings if settings is not None else get_settings()
 
     application = FastAPI(
@@ -62,31 +137,27 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings
+    application.state.runtime_builder = runtime_builder
 
-    if ingestion_repository is None:
-        engine = build_async_engine(resolved_settings)
-        session_factory = build_session_factory(engine)
-        resolved_repository: IngestionRepositoryProtocol = PostgresIngestionRepository(
-            session_factory=session_factory
-        )
-        application.state.db_engine = engine
-    else:
-        resolved_repository = ingestion_repository
-        application.state.db_engine = None
+    has_test_overrides = ingestion_repository is not None or ingestion_service is not None
+    application.state.runtime_managed = not has_test_overrides
+    _clear_runtime_bindings(application, clear_ingestion=True)
 
-    resolved_service: EventIngestionProtocol = (
-        ingestion_service
-        if ingestion_service is not None
-        else EventIngestionService(
-            normalizer=DeterministicEventNormalizer(),
-            repository=resolved_repository,
-            max_transcript_turns=resolved_settings.max_transcript_turns,
-        )
-    )
+    if has_test_overrides:
+        application.state.ingestion_repository = ingestion_repository
+        application.state.ingestion_service = ingestion_service
 
-    application.state.ingestion_repository = resolved_repository
-    application.state.ingestion_service = resolved_service
     application.include_router(system_router)
+
+    @application.exception_handler(AuthenticationError)
+    async def handle_authentication_error(
+        _request: Request, exc: AuthenticationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Bearer"},
+            content={"error_code": exc.error_code, "detail": str(exc)},
+        )
 
     @application.exception_handler(MissingIdempotencyKeyError)
     async def handle_missing_idempotency_key(
