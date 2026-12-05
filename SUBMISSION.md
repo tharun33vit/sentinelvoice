@@ -4,7 +4,7 @@
 - **Candidate Name:** Tharun Kumar M
 - **Institution & Roll Identifier:** Vellore Institute of Technology (VIT), Vellore | 23BCE0371
 - **GitHub Repository Link:** https://github.com/tharun33vit/sentinelvoice
-- **Target Commit Hash:** To be supplied separately to the campus coordinator.
+- **Target Commit Hash:** `f449f1f360c7e848c56d01e242cf24b1049a4d57` (pre-documentation submission commit).
 
 ## 1. Problem Definition
 
