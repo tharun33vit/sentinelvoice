@@ -15,7 +15,8 @@ COPY requirements-runtime.lock pyproject.toml alembic.ini ./
 COPY alembic ./alembic
 COPY src ./src
 
-RUN pip install --no-cache-dir -r requirements-runtime.lock \
+# Install pinned runtime + build-backend dependencies (includes setuptools==84.2.1)
+RUN pip install --no-cache-dir --no-deps -r requirements-runtime.lock \
     && pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
 USER sentinel

@@ -17,6 +17,7 @@ import sentinelvoice.demo as demo_module
 from sentinelvoice.audit.models import AuditChainVerificationReport, AuditEventCategory
 from sentinelvoice.config.settings import Settings
 from sentinelvoice.demo import (
+    DemoConfig,
     DemoConfigurationError,
     DemoExecutionError,
     DemoResult,
@@ -358,3 +359,296 @@ async def test_run_demo_exercises_full_flow_and_cleans_up_on_shutdown(
     assert result.conversation_version == 2
     assert result.audit_records_for_conversation == 3
     assert result.verified_chain_records == 3
+
+
+@pytest.mark.unit
+async def test_probe_database_retries_and_disposes_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """probe_database retries transient failures within wait_seconds and always disposes."""
+    cfg = DemoConfig(
+        database_url="postgresql+asyncpg://u:SuperSecret99@127.0.0.1:5432/sv_probe",
+        bearer_token="ephemeral-token-test",
+        using_ephemeral_token=True,
+        env="test",
+        log_level="WARNING",
+        active_policy_version="v1.0.0",
+        worker_timeout_seconds=5.0,
+        dotenv_path=None,
+    )
+    attempts = 0
+    disposals = 0
+
+    class _FakeConn:
+        async def __aenter__(self) -> _FakeConn:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, _stmt: object) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 2:
+                raise ConnectionRefusedError("SuperSecret99 connection refused")
+
+    class _FakeEngine:
+        def connect(self) -> _FakeConn:
+            return _FakeConn()
+
+        async def dispose(self) -> None:
+            nonlocal disposals
+            disposals += 1
+
+    monkeypatch.setattr(demo_module, "build_async_engine", lambda _settings: _FakeEngine())
+    await demo_module.probe_database(cfg, wait_seconds=2.0, poll_interval_seconds=0.01)
+    assert attempts == 2
+    assert disposals == 2
+
+    # Single-shot failure sanitizes secrets cleanly
+    attempts = -10
+    with pytest.raises(DemoExecutionError) as exc_fail:
+        await demo_module.probe_database(cfg, wait_seconds=0.0)
+    assert "SuperSecret99" not in str(exc_fail.value)
+    assert disposals == 3
+
+
+@pytest.mark.unit
+async def test_probe_database_cancellation_disposes_hanging_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout cancellation during probe_database connect still disposes engine."""
+    import asyncio
+
+    cfg = DemoConfig(
+        database_url="postgresql+asyncpg://u:SuperSecret99@127.0.0.1:5432/sv_hang",
+        bearer_token="ephemeral-token-test",
+        using_ephemeral_token=True,
+        env="test",
+        log_level="WARNING",
+        active_policy_version="v1.0.0",
+        worker_timeout_seconds=5.0,
+        dotenv_path=None,
+    )
+    disposals = 0
+
+    class _HangingConn:
+        async def __aenter__(self) -> _HangingConn:
+            await asyncio.sleep(5.0)
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _HangingEngine:
+        def connect(self) -> _HangingConn:
+            return _HangingConn()
+
+        async def dispose(self) -> None:
+            nonlocal disposals
+            disposals += 1
+
+    monkeypatch.setattr(demo_module, "build_async_engine", lambda _settings: _HangingEngine())
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            demo_module.probe_database(cfg, wait_seconds=2.0, poll_interval_seconds=0.05),
+            timeout=0.08,
+        )
+    assert disposals == 1
+
+
+@pytest.mark.unit
+def test_main_enforces_global_timeout_and_cleans_real_lifespan_worker_and_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real run_demo timeout cancels active lifespan, stops OutboxWorker, and disposes engine."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+    from sentinelvoice.main import create_app as real_create_app
+    from sentinelvoice.observability.metrics import InMemoryMetricsRecorder
+    from sentinelvoice.persistence.interfaces import OutboxClaimBatch
+    from sentinelvoice.processing.worker import OutboxWorker, OutboxWorkerConfig
+    from sentinelvoice.runtime import compose_runtime_container
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "SENTINELVOICE_DATABASE_URL="
+        "postgresql+asyncpg://demo_u:TopSecretTimeout99@127.0.0.1:5432/sv_timeout\n",
+        encoding="utf-8",
+    )
+    cfg = resolve_demo_config(dotenv_path=dotenv)
+    monkeypatch.setattr(demo_module, "resolve_demo_config", lambda **_kw: cfg)
+
+    captured_state: dict[str, Any] = {
+        "disposed": False,
+        "worker_stopped": False,
+        "worker_was_running": False,
+    }
+
+    def _custom_runtime_builder(runtime_settings: Settings) -> Any:
+        fake_engine = MagicMock(spec=AsyncEngine)
+
+        async def _dispose() -> None:
+            captured_state["disposed"] = True
+
+        fake_engine.dispose = AsyncMock(side_effect=_dispose)
+
+        class _NullScalarResult:
+            def scalar_one_or_none(self) -> None:
+                return None
+
+        class _NullSession:
+            async def __aenter__(self) -> _NullSession:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def execute(self, _stmt: object) -> _NullScalarResult:
+                return _NullScalarResult()
+
+        fake_sf = MagicMock(spec=async_sessionmaker[AsyncSession], return_value=_NullSession())
+        container = compose_runtime_container(
+            settings=runtime_settings,
+            db_engine=fake_engine,
+            session_factory_builder=lambda _eng: fake_sf,
+        )
+
+        # Replace worker/ingestion with non-DB doubles inside the REAL OutboxWorker lifecycle
+        class _IdleOutboxRepo:
+            async def claim_batch(self, **_kw: object) -> OutboxClaimBatch:
+                return OutboxClaimBatch(records=(), reclaimed_count=0, dead_lettered_count=0)
+
+        class _NeverFinishIngest:
+            def __init__(self) -> None:
+                self._seen: dict[str, tuple[Any, Any]] = {}
+                self._audit_service = container.audit_service
+                self._uow = container.unit_of_work
+
+            async def ingest(self, *, idempotency_key: str, payload: Any) -> IngestionReceipt:
+                existing = self._seen.get(idempotency_key)
+                if existing is not None:
+                    ev_id, ob_id = existing
+                    return IngestionReceipt(
+                        event_id=ev_id,
+                        outbox_event_id=ob_id,
+                        conversation_id=payload.conversation_id,
+                        event_type=EventType.CONVERSATION_STARTED,
+                        payload_digest="a" * 64,
+                        status=EventStatus.PENDING,
+                        received_at=datetime.now(UTC),
+                        deduplicated=True,
+                    )
+                ev_id = uuid4()
+                ob_id = uuid4()
+                self._seen[idempotency_key] = (ev_id, ob_id)
+                return IngestionReceipt(
+                    event_id=ev_id,
+                    outbox_event_id=ob_id,
+                    conversation_id=payload.conversation_id,
+                    event_type=EventType.CONVERSATION_STARTED,
+                    payload_digest="a" * 64,
+                    status=EventStatus.PENDING,
+                    received_at=datetime.now(UTC),
+                    deduplicated=False,
+                )
+
+        real_worker = OutboxWorker(
+            outbox_repository=_IdleOutboxRepo(),  # type: ignore[arg-type]
+            handler=container.outbox_handler,
+            config=OutboxWorkerConfig(poll_interval_seconds=0.05),
+            metrics=InMemoryMetricsRecorder(),
+            audit_service=container.audit_service,
+        )
+        orig_stop = real_worker.stop
+
+        async def _tracked_stop(*, timeout_seconds: float = 10.0) -> None:
+            captured_state["worker_was_running"] = real_worker.is_running
+            await orig_stop(timeout_seconds=timeout_seconds)
+            captured_state["worker_stopped"] = not real_worker.is_running
+
+        monkeypatch.setattr(real_worker, "stop", _tracked_stop)
+        container.outbox_worker = real_worker
+        container.ingestion_service = _NeverFinishIngest()  # type: ignore[assignment]
+        return container
+
+    def _app_with_real_lifespan(settings: Settings) -> FastAPI:
+        return real_create_app(settings=settings, runtime_builder=_custom_runtime_builder)
+
+    real_run_demo = demo_module.run_demo
+    monkeypatch.setattr(
+        demo_module,
+        "run_demo",
+        lambda c: real_run_demo(c, app_builder=_app_with_real_lifespan, poll_interval_seconds=0.02),
+    )
+
+    exit_code = main(["--timeout-seconds", "0.25"])
+    captured = capsys.readouterr()
+    assert exit_code == 124, f"stderr={captured.err}"
+    assert "TIMEOUT ERROR" in captured.err
+    assert "phase=demo-execution" in captured.err
+    assert "TopSecretTimeout99" not in captured.err
+    assert cfg.bearer_token not in captured.err
+    assert captured_state["worker_was_running"] is True
+    assert captured_state["worker_stopped"] is True
+    assert captured_state["disposed"] is True
+
+
+@pytest.mark.unit
+def test_lockfiles_utf8_no_bom_docker_pinning_and_prod_auth_fail_closed() -> None:
+    """Lockfiles must be UTF-8 no-BOM, demo lockfile complete, and prod auth fail-closed."""
+    from pydantic import ValidationError
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for name in (
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements-runtime.lock",
+        "requirements-demo.lock",
+        "requirements.lock",
+        "Dockerfile",
+        "docker-compose.yml",
+        "docker-compose.test.yml",
+        "README.md",
+    ):
+        raw = (repo_root / name).read_bytes()
+        assert not raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf")), f"BOM in {name}"
+        raw.decode("utf-8")
+
+    def _parse_pins(filename: str) -> dict[str, str]:
+        txt = (repo_root / filename).read_text(encoding="utf-8")
+        return {
+            line.split("==", 1)[0].strip().lower(): line.split("==", 1)[1].split(";", 1)[0].strip()
+            for line in txt.splitlines()
+            if "==" in line
+        }
+
+    rt_lines = _parse_pins("requirements-runtime.lock")
+    demo_lines = _parse_pins("requirements-demo.lock")
+    lock_lines = _parse_pins("requirements.lock")
+
+    assert rt_lines.get("setuptools") == "84.2.1"
+    for pkg, ver in rt_lines.items():
+        assert demo_lines.get(pkg) == ver
+        assert lock_lines.get(pkg) == ver
+    for demo_pkg in ("httpx", "httpcore", "certifi"):
+        assert demo_pkg in demo_lines
+        assert demo_lines[demo_pkg] == lock_lines[demo_pkg]
+
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "SENTINELVOICE_API_BEARER_TOKEN: ${SENTINELVOICE_API_BEARER_TOKEN:?" in compose_text
+    assert "sentinelvoice-local-compose-dev-token" not in compose_text
+
+    test_compose_text = (repo_root / "docker-compose.test.yml").read_text(encoding="utf-8")
+    assert "requirements.lock" in test_compose_text
+    assert "requirements-dev.txt" not in test_compose_text
+
+    # Confirm production/staging Settings still fail closed without a bearer token
+    for env_name in ("production", "staging"):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, env=env_name, api_bearer_token=None)

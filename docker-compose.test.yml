@@ -30,7 +30,7 @@ services:
     volumes:
       - .:/app
     command: >
-      sh -c "pip install --no-cache-dir -r requirements-dev.txt
+      sh -c "pip install --no-cache-dir --no-deps -r requirements.lock
       && pip install --no-cache-dir --no-deps --no-build-isolation -e .
       && alembic upgrade head
       && pytest -v -m 'integration or concurrency'"

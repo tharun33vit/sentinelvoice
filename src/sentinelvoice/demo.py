@@ -172,7 +172,10 @@ def resolve_demo_config(
     if not db_url:
         raise DemoConfigurationError(
             "Missing database configuration: set SENTINELVOICE_DATABASE_URL in your environment "
-            "or define SENTINELVOICE_DATABASE_URL in .env."
+            "or define SENTINELVOICE_DATABASE_URL in .env "
+            "(for local PostgreSQL use 127.0.0.1:5432; on Docker hosts run "
+            "'docker compose up -d postgres' and point SENTINELVOICE_DATABASE_URL at "
+            "127.0.0.1:5432)."
         )
     if not db_url.startswith("postgresql+asyncpg://"):
         raise DemoConfigurationError(
@@ -249,19 +252,47 @@ def _build_runtime_settings(config: DemoConfig) -> Settings:
     )
 
 
-async def probe_database(config: DemoConfig) -> None:
-    """Verify PostgreSQL connectivity (`SELECT 1`) and dispose the temporary engine cleanly."""
-    engine: AsyncEngine = build_async_engine(_build_runtime_settings(config))
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-    except Exception as exc:
-        safe_detail = sanitize_secrets(str(exc), secrets_to_mask=_secret_substrings(config))
-        raise DemoExecutionError(
-            f"PostgreSQL connectivity check failed ({type(exc).__name__}): {safe_detail}"
-        ) from exc
-    finally:
-        await engine.dispose()
+async def probe_database(
+    config: DemoConfig,
+    *,
+    wait_seconds: float = 0.0,
+    poll_interval_seconds: float = 0.5,
+) -> None:
+    """Verify PostgreSQL connectivity (`SELECT 1`), optionally retrying until deadline."""
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    attempt = 0
+
+    while True:
+        attempt += 1
+        remaining = deadline - time.monotonic()
+        per_attempt_timeout = min(5.0, remaining) if wait_seconds > 0.0 else 5.0
+        if wait_seconds > 0.0 and per_attempt_timeout <= 0.0:
+            raise TimeoutError(
+                f"Timed out after {wait_seconds:.1f}s waiting for PostgreSQL connectivity."
+            )
+
+        engine: AsyncEngine = build_async_engine(_build_runtime_settings(config))
+        try:
+            async with engine.connect() as conn:
+                await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=per_attempt_timeout)
+            return
+        except TimeoutError as exc:
+            if wait_seconds <= 0.0 or time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"PostgreSQL connectivity probe timed out on attempt {attempt}."
+                ) from exc
+        except Exception as exc:
+            if wait_seconds <= 0.0 or time.monotonic() >= deadline:
+                safe_detail = sanitize_secrets(str(exc), secrets_to_mask=_secret_substrings(config))
+                raise DemoExecutionError(
+                    f"PostgreSQL connectivity check failed ({type(exc).__name__}): {safe_detail}"
+                ) from exc
+        finally:
+            await engine.dispose()
+
+        sleep_for = min(poll_interval_seconds, max(0.05, deadline - time.monotonic()))
+        if sleep_for > 0.0:
+            await asyncio.sleep(sleep_for)
 
 
 def apply_migrations_sync(config: DemoConfig) -> None:
@@ -570,6 +601,44 @@ def format_demo_report(result: DemoResult) -> str:
     return "\n".join(lines)
 
 
+def _remaining_budget(deadline: float, *, total_seconds: float, phase: str) -> float:
+    """Compute positive remaining time before global deadline or raise phase TimeoutError."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError(
+            f"Exceeded {total_seconds:.1f}s execution deadline before phase '{phase}'."
+        )
+    return remaining
+
+
+async def _run_migrations_bounded(config: DemoConfig, *, timeout_seconds: float) -> None:
+    """Execute Alembic upgrade head in a worker thread under an async timeout bound."""
+    await asyncio.wait_for(
+        asyncio.to_thread(apply_migrations_sync, config),
+        timeout=timeout_seconds,
+    )
+
+
+async def _run_demo_bounded(
+    config: DemoConfig,
+    *,
+    timeout_seconds: float,
+) -> DemoResult:
+    """Execute run_demo bounded by remaining execution deadline."""
+    bounded_worker_timeout = min(config.worker_timeout_seconds, timeout_seconds)
+    bounded_config = DemoConfig(
+        database_url=config.database_url,
+        bearer_token=config.bearer_token,
+        using_ephemeral_token=config.using_ephemeral_token,
+        env=config.env,
+        log_level=config.log_level,
+        active_policy_version=config.active_policy_version,
+        worker_timeout_seconds=bounded_worker_timeout,
+        dotenv_path=config.dotenv_path,
+    )
+    return await asyncio.wait_for(run_demo(bounded_config), timeout=timeout_seconds)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting config check, DB probe, migration upgrade, and full demo."""
     parser = argparse.ArgumentParser(description="SentinelVoice reproducible one-command demo.")
@@ -584,7 +653,34 @@ def main(argv: list[str] | None = None) -> int:
         default=20.0,
         help="Maximum seconds to wait for outbox worker completion.",
     )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=180.0,
+        help="Global execution deadline in seconds for the invoked demo phase.",
+    )
+    parser.add_argument(
+        "--probe-wait-seconds",
+        type=float,
+        default=0.0,
+        help="Optional wait window in seconds to retry PostgreSQL readiness during --probe-db.",
+    )
     args = parser.parse_args(argv)
+    if args.timeout_seconds <= 0.0:
+        print("CONFIGURATION ERROR: --timeout-seconds must be > 0.", file=sys.stderr)
+        print("Exit code: 2", file=sys.stderr)
+        return 2
+    if args.worker_timeout <= 0.0:
+        print("CONFIGURATION ERROR: --worker-timeout must be > 0.", file=sys.stderr)
+        print("Exit code: 2", file=sys.stderr)
+        return 2
+    if args.probe_wait_seconds < 0.0:
+        print("CONFIGURATION ERROR: --probe-wait-seconds must be >= 0.", file=sys.stderr)
+        print("Exit code: 2", file=sys.stderr)
+        return 2
+
+    deadline = time.monotonic() + float(args.timeout_seconds)
+    current_phase = "config"
 
     try:
         config = resolve_demo_config(worker_timeout_seconds=args.worker_timeout)
@@ -592,23 +688,48 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Database config OK: {redact_database_url(config.database_url)}")
             return 0
         if args.probe_db:
-            asyncio.run(probe_database(config))
+            current_phase = "db-probe"
+            remaining = _remaining_budget(
+                deadline, total_seconds=args.timeout_seconds, phase=current_phase
+            )
+            effective_wait = min(float(args.probe_wait_seconds), remaining)
+            asyncio.run(
+                asyncio.wait_for(
+                    probe_database(config, wait_seconds=effective_wait),
+                    timeout=remaining,
+                )
+            )
             print(f"PostgreSQL connectivity OK: {redact_database_url(config.database_url)}")
             return 0
         if args.migrate:
-            apply_migrations_sync(config)
+            current_phase = "migrate"
+            remaining = _remaining_budget(
+                deadline, total_seconds=args.timeout_seconds, phase=current_phase
+            )
+            asyncio.run(_run_migrations_bounded(config, timeout_seconds=remaining))
             print("Alembic migrations verified at head.")
             return 0
 
-        result = asyncio.run(run_demo(config))
+        current_phase = "demo-execution"
+        remaining = _remaining_budget(
+            deadline, total_seconds=args.timeout_seconds, phase=current_phase
+        )
+        result = asyncio.run(_run_demo_bounded(config, timeout_seconds=remaining))
         print(format_demo_report(result))
         return result.exit_code
     except DemoConfigurationError as exc:
         print(f"CONFIGURATION ERROR: {exc}", file=sys.stderr)
         print("Exit code: 2", file=sys.stderr)
         return 2
+    except TimeoutError as exc:
+        print(
+            f"TIMEOUT ERROR (phase={current_phase}, limit={args.timeout_seconds:.1f}s): {exc}",
+            file=sys.stderr,
+        )
+        print("Exit code: 124", file=sys.stderr)
+        return 124
     except Exception as exc:
-        print(f"DEMO FAILED: {exc}", file=sys.stderr)
+        print(f"DEMO FAILED (phase={current_phase}): {exc}", file=sys.stderr)
         print("Exit code: 1", file=sys.stderr)
         return 1
 

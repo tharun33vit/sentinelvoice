@@ -40,6 +40,8 @@ services:
       - .env.example
     environment:
       SENTINELVOICE_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sentinelvoice}:${POSTGRES_PASSWORD:-sentinelvoice_dev}@postgres:5432/${POSTGRES_DB:-sentinelvoice}
+      # Explicit token required from host environment (never commit a reusable token in Compose).
+      SENTINELVOICE_API_BEARER_TOKEN: ${SENTINELVOICE_API_BEARER_TOKEN:?Set SENTINELVOICE_API_BEARER_TOKEN before starting SentinelVoice Compose (generate one with python -c "import secrets; print(secrets.token_urlsafe(24))")}
     ports:
       - "8000:8000"
     depends_on:
